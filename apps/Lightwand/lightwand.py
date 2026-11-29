@@ -788,13 +788,22 @@ class Room(Hass):
         
         if self.active_motion_sensors:
             return
+        # State manual for the motion: motion end leaves the light as it is
+        is_night_mode = self.LIGHT_MODE.startswith(translations.night)
+        manual = [
+            light for light in self.roomlight
+            if light.motion
+            and self._motion_applies(light, is_night_mode)
+            and light.is_manual(lightmode = self.LIGHT_MODE, motion = True)
+        ]
         # Motion has ended also when a media player is on
         for light in self.roomlight:
             light.motion = False
             light.last_motion_brightness = 0
         if self.check_mediaplayers_off():
             for light in self.roomlight:
-                light.setLightMode(lightmode = self.LIGHT_MODE)
+                if light not in manual:
+                    light.setLightMode(lightmode = self.LIGHT_MODE)
 
     def state_changed(self, entity, attribute, old, new, kwargs) -> None:
         """ Update light settings when state of a HA entity is updated. """
@@ -829,6 +838,14 @@ class Room(Hass):
     ) -> bool:
         """ Decide which mode to use for a single light. """
 
+        if not self.active_motion_sensors:
+            return False
+
+        return self._motion_applies(light, is_night_mode)
+
+    def _motion_applies(self, light, is_night_mode: bool) -> bool:
+        """ True if motion steers *light* in the current mode. """
+
         if is_night_mode and not light.night_motion:
             return False
 
@@ -838,10 +855,7 @@ class Room(Hass):
         if self.LIGHT_MODE == translations.away and self.roomtype not in ('outdoor', 'hallway'):
             return False
 
-        if self.active_motion_sensors:
-            return light.motionlight
-
-        return False
+        return bool(light.motionlight)
 
         # Media Player / sensors
     def media_on(self, entity, attribute, old, new, kwargs) -> None:
@@ -862,7 +876,8 @@ class Room(Hass):
                 if self.get_state(mediaplayer['mediaplayer'], namespace = self.HASS_namespace) not in ('off', 'idle', 'paused', 'unavailable', 'unknown'):
                     for light in self.roomlight:
                         if ((light.checkConditions(light.conditions) and light.checkLuxConstraints()) or
-                            light.current_keep_on_Condition
+                            light.current_keep_on_Condition or
+                            light.is_manual(lightmode = mediaplayer['mode'])
                         ):
                             force_change = self.LIGHT_MODE == translations.reset
                             light.setLightMode(lightmode = mediaplayer['mode'], force_change = force_change)

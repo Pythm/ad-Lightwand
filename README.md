@@ -311,7 +311,7 @@ Lightwand can be used together with the [Adaptive Lighting custom component for 
 - **`turn_off`**: Turns the light off at the given time or in the specified mode.
 - **`adjust`**: Does not turn the light on or off, but adjusts it to the `light_data` defined for the current state. When the light is turned on by hand, the `light_data` level is applied at that moment (after `settle_time`). This is not counted as a manual change, also with `take_manual_control`.
 - **`pass`**: Lightwand will apply the `light_data` as a "turn on" command, but **will not send a new command** if the light is already on. Lights running a program (e.g., "sunrise" effect in Philips Hue) will **restart the program** every time a new command is sent.
-- **`manual`**: Lightwand will **not interact** with the light in this mode.
+- **`manual`**: Lightwand will **not interact** with the light in this mode. This includes motion start and motion end, and a failing `lux_constraint` or `conditions` does not turn the light off. A light with only `motionlights` also stays as it is when there is no motion, while its active motionlights state is `manual`. `manual` always wins over `motionlights`: if the active automation or mode is `manual`, motion does nothing, even if `motionlights` are defined.
 - **`lux_controlled`**: The light will be on if **lux levels are below the defined `lux_constraint`**.
 
 **Example**:

@@ -174,9 +174,13 @@ class Light:
                     self.has_adaptive_state = True
 
         # ----- Create default fallback automations------------------------------
+        # Keys of lists that are only the inserted 'turn_off' of a motion only light / mode.
+        # Without motion such a light follows the state of its motionlights for 'manual'.
+        self.fallback_off_keys: Set = set()
         if self.motionlight and not self.automations:
             self.automations = [Automation(time='00:00:00', state='turn_off')]
             self.automations_original = copy.deepcopy(self.automations)
+            self.fallback_off_keys.add('normal')
         elif not self.automations:
             self.automations = [Automation(time='00:00:00', state='none')]
             self.automations_original = copy.deepcopy(self.automations)
@@ -209,6 +213,7 @@ class Light:
             if mode.motionlights and not mode.automations:
                 mode.automations = [Automation(time='00:00:00', state='turn_off')]
                 mode.original_automations = copy.deepcopy(mode.automations)
+                self.fallback_off_keys.add(('mode', mode.mode))
 
         self.ADapi.run_daily(self.rundaily_Automation_Adjustments, '00:01:00')
 
@@ -506,6 +511,81 @@ class Light:
 
         return True
 
+    def _state_now(self, automations) -> Optional[str]:
+        """ State of the automation that is active now in *automations*. None for no list. """
+
+        if not automations:
+            return None
+        try:
+            return automations[self.find_time(automations = automations)].light_properties.state
+        except (TypeError, ValueError, AttributeError):
+            return None
+
+    def _motion_state_now(self, mode: Optional[LightMode]) -> Optional[str]:
+        """ State in the motionlights of *mode* (None: the light's own motionlights) that is active now. """
+
+        motionlights = mode.motionlights if mode is not None else self.motionlight
+        if isinstance(motionlights, List):
+            return self._state_now(motionlights)
+        if isinstance(motionlights, LightProperties):
+            return motionlights.state
+        if mode is None and motionlights is True:
+            # Only modes have motionlights: motion uses the automations
+            return self._state_now(self.automations)
+        return None
+
+    def is_manual(self, lightmode: str = 'none', motion: bool = False) -> bool:
+        """ True when the state in effect now for *lightmode* is 'manual'. Lightwand then leaves the light
+        as it is: no command, whatever lux and conditions say, also not at motion start or motion end.
+        *motion*: the state that applies while motion steers the light. Resolves the lists the same way
+        as _setLightMode / _setMotion do. """
+
+        if lightmode == 'none':
+            lightmode = self.lightmode
+        elif lightmode == translations.reset:
+            lightmode = translations.automagical
+        if lightmode == translations.custom:
+            return False
+
+        if motion and self.is_manual(lightmode = lightmode):
+            # Manual in the mode / automations blocks motion, also if motionlights are defined
+            return True
+
+        mode = self.light_modes_by_name.get(lightmode) if lightmode != translations.automagical else None
+        if mode is not None:
+            if motion and mode.motionlights:
+                return self._motion_state_now(mode) == 'manual'
+            if mode.automations:
+                if ('mode', mode.mode) in self.fallback_off_keys:
+                    return (
+                        (mode.light_properties is not None and mode.light_properties.state == 'manual')
+                        or self._motion_state_now(mode) == 'manual'
+                    )
+                return self._state_now(mode.automations) == 'manual'
+            return mode.light_properties is not None and mode.light_properties.state == 'manual'
+
+        # Built in modes keep their own behaviour
+        if lightmode in (translations.fire, translations.wash):
+            return False
+        if motion:
+            return self._motion_state_now(None) == 'manual'
+        if lightmode in (translations.away, translations.off) or lightmode.startswith(translations.night):
+            return False
+        if 'normal' in self.fallback_off_keys:
+            return self._motion_state_now(None) == 'manual'
+        return self._state_now(self.automations) == 'manual'
+
+    def _leave_as_is(self, lightmode: str) -> None:
+        """ State 'manual': no command to the light. A running dim stops and Adaptive Lighting lets go,
+        as for 'manual' in setLightAutomation. """
+
+        self.lightmode = lightmode
+        self._stop_dim_by_one()
+        self.adjust_active = False
+        if self.has_adaptive_state:
+            self.setAdaptiveLightingOff()
+        self.automation_set = True
+
     def setLightMode(self, lightmode: str = 'none', force_change: bool = False) -> None:
         """ Main routine that decides what to do with the light(s) depending on the
         currently selected *mode* and on the conditions that are enabled """
@@ -573,6 +653,11 @@ class Light:
             # lux condition are true.
             if not self.current_OnCondition or not self.current_LuxCondition:
                 lightmode = translations.automagical
+
+        if self.is_manual(lightmode = lightmode):
+            # State manual: the light stays as it is, also when lux or conditions fail
+            self._leave_as_is(lightmode if lightmode in self.light_modes_by_name else translations.automagical)
+            return
 
         if lightmode != translations.automagical:
             mode = self.light_modes_by_name.get(lightmode)
@@ -647,6 +732,14 @@ class Light:
             return
 
         self.motion = True
+        if self.is_manual(lightmode = lightmode, motion = True):
+            # State manual: motion does not change the light, also when lux or conditions fail
+            if lightmode != self.lightmode and self.is_manual(lightmode = lightmode):
+                self.setLightMode(lightmode = lightmode)
+            else:
+                self._leave_as_is(lightmode)
+            return
+
         self.current_OnCondition = self.checkConditions(conditions = self.conditions) if self.conditions is not None else True
         new_LuxCondition = self.checkLuxConstraints()
 
@@ -1648,6 +1741,11 @@ class ToggleLight(Light):
 
         if lightmode == translations.custom:
             self.lightmode = lightmode
+            return
+
+        if self.is_manual(lightmode = lightmode):
+            # State manual: no toggling
+            self.lightmode = lightmode if lightmode in self.light_modes_by_name else translations.automagical
             return
 
         if lightmode not in (translations.automagical, translations.reset):
