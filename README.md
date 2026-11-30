@@ -483,7 +483,7 @@ Use `offset` to dynamically increase or decrease brightness for dimmable lights 
 
 
 #### **Room-Level Options**  
-- `exclude_from_custom`: Excludes the room from `custom` and `wash` modes (useful for outdoor or kid’s rooms).  
+- `exclude_from_custom`: Excludes the room from house-wide `custom` and `wash` events (useful for outdoor or kid’s rooms). The room can still be set explicitly with `custom_<appName>` / `wash_<appName>` or by its own `selector_input`. Bedrooms and outdoor rooms behave the same way.  
 - `prevent_off_to_automagical`: Keeps lights `off` if a new mode is `automagical`.  
 - `prevent_night_to_morning`: Keeps lights in `night` mode if a new mode is `morning` or `automagical`.  
 

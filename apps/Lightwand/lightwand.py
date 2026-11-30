@@ -95,9 +95,11 @@ class Room(Hass):
 
         options = self.args.get('options', [])
         opts = set(options)
-        if 'exclude_from_custom' in opts or self.roomtype in ('outdoor', 'bedroom'):
-            self.all_modes.discard(translations.custom)
-            self.all_modes.discard(translations.wash)
+        # custom/wash stay valid modes for the room, but a house-wide event does not set them.
+        # They are only applied by <mode>_<appName> or by the room's own selector_input.
+        self.explicit_custom_wash: bool = (
+            'exclude_from_custom' in opts or self.roomtype in ('outdoor', 'bedroom')
+        )
 
         night_motion      = 'night_motion'      in opts or self.roomtype == 'outdoor'
         dim_while_motion  = 'dim_while_motion'  in opts
@@ -472,6 +474,14 @@ class Room(Hass):
 
         modename, roomname = _parse_mode_and_room(mode)
         if roomname is not None and roomname != str(self.name):
+            return
+
+        if (
+            roomname is None
+            and self.explicit_custom_wash
+            and modename in (translations.custom, translations.wash)
+        ):
+            self.log(f"{self.name} is excluded from {modename} unless {modename}_{self.name} is used", level = 'DEBUG')
             return
 
         if modename == translations.fire:
