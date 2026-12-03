@@ -99,6 +99,8 @@ class Light:
         self.transition_time:int = 0
         self.current_light_data:dict = {}
         self.check_if_on_executed_handler = None
+        self.on_commands_sent:int = 0               # counts on-commands that went out
+        self.verify_retries:int = 0                 # forced resends since the last new command (verify_if_executed)
         self.pending_command_handlers: list = []    # random_turn_on_delay / toggle timers not yet fired
         self.list_timer_handlers: list = []         # timers for the times of the active automation list
         self.active_timer_key = None
@@ -1299,12 +1301,15 @@ class Light:
             elif old_on_status and self.is_turned_on_by_automation is False and self.manual_override:
                 self.manual_override = False
 
-    def turn_on_lights(self, light_data: dict = None) -> None:
+    def turn_on_lights(self, light_data: dict = None, force: bool = False) -> None:
         """ Turns all lights in ``self.lights`` on with the supplied *light_data*. """
 
         light_data = copy.deepcopy(light_data) if light_data else {}
-        if self._check_update_light_with_new_data(light_data=light_data):
+        if self._check_update_light_with_new_data(light_data=light_data, force=force):
             self._cancel_pending_commands()
+            self.on_commands_sent += 1
+            if not force:
+                self.verify_retries = 0
             self.current_light_data = copy.deepcopy(light_data)
             self.is_turned_on_by_automation = True
             self.automation_set = False
@@ -1412,12 +1417,14 @@ class Light:
 
         self.ADapi.turn_off(light, namespace = self.HASS_namespace)
 
-    def _check_update_light_with_new_data(self, light_data: dict = None) -> bool:
+    def _check_update_light_with_new_data(self, light_data: dict = None, force: bool = False) -> bool:
         """ True if the command must be sent: new data, light not confirmed on,
-        or the last command was an off. """
+        or the last command was an off. *force* always sends (used when a verify found that
+        the light did not follow the last command). """
 
         light_data = self._validate_light_data(light_data or {})
         return (
+            force or
             self.current_light_data != light_data or
             self.is_on is not True or
             self.is_turned_on_by_automation is False
@@ -1430,7 +1437,11 @@ class Light:
         return data
 
     def _check_if_on_executed(self, **kwargs) -> None:
-        """ Check if light has received update """
+        """ Check if light has received update. If the light did not follow, re-evaluate the mode
+        and make sure the command really goes out again: the re-evaluation alone sends nothing
+        when the data is unchanged and the light is on, so a light stuck at the wrong brightness
+        was never corrected. """
+
         if not self.automation_set and not self.manual_override and self.dimHandler is None:
             if self.current_light_data:
                 diff = 0
@@ -1438,16 +1449,39 @@ class Light:
                     diff = abs(self.brightness - self.current_light_data['brightness'])
                 if diff > 15 :
                     self.ADapi.log(f"Need to execute turn on {self.lights[0]} with brightness {self.brightness}. Light Data: {self.current_light_data}") ###
+                    sent_before = self.on_commands_sent
                     if self.motion:
                         self.setMotion()
                     else:
                         self.setLightMode()
+                    if self.on_commands_sent != sent_before:
+                        return      # the re-evaluation sent a command itself
+                    self._resend_current_command()
+                else:
+                    self.verify_retries = 0
             elif self.is_on is not True:
                 self.ADapi.log(f"Need to execute turn on {self.lights[0]} without light_data.") ###
                 if self.motion:
                     self.setMotion()
                 else:
                     self.setLightMode()
+
+    def _resend_current_command(self) -> None:
+        """ Sends the last on-command again, at most 3 times per command. Does nothing when the
+        re-evaluation has turned the light off, put it in manual/custom, or has no data. """
+
+        if (
+            self.is_turned_on_by_automation is not True
+            or self.manual_override
+            or not self.current_light_data
+        ):
+            return
+        if self.verify_retries >= 3:
+            self.ADapi.log(f"{self.lights[0]} did not follow the command after {self.verify_retries} resends. Giving up until next command.", level = 'WARNING')
+            return
+        self.verify_retries += 1
+        self.ADapi.log(f"Resending command to {self.lights[0]} (try {self.verify_retries}/3): {self.current_light_data}") ###
+        self.turn_on_lights(light_data = self.current_light_data, force = True)
 
 
 class MQTTLight(Light):
@@ -1565,12 +1599,15 @@ class MQTTLight(Light):
                 f"and provide what MQTT brigde and light type you are trying to control, in addition to the data sent from broker: {lux_data}"
             )
 
-    def turn_on_lights(self, light_data: dict = None) -> None:
+    def turn_on_lights(self, light_data: dict = None, force: bool = False) -> None:
         """ Turns on lights with given data. """
 
         light_data = copy.deepcopy(light_data) if light_data else {}
-        if self._check_update_light_with_new_data(light_data=light_data):
+        if self._check_update_light_with_new_data(light_data=light_data, force=force):
             self._cancel_pending_commands()
+            self.on_commands_sent += 1
+            if not force:
+                self.verify_retries = 0
             self.current_light_data = copy.deepcopy(light_data)
             self.is_turned_on_by_automation = True
             self.automation_set = False

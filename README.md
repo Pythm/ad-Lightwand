@@ -935,7 +935,7 @@ key | optional | type | default | introduced in | description
 `class` | False | string | | v1.0.0 | The name of the Class.
 `HASS_namespace` | True | string | default | v1.1.0 | HASS namespace
 `MQTT_namespace` | True | string | mqtt | v1.1.0 | MQTT namespace
-`options` | True | list | False | v1.1.5 | Can contain exclude_from_custom to exclude the room from custom mode, night_motion to allow motion detection during night, dim_while_motion, and verify_if_executed. With verify_if_executed Lightwand checks a few seconds after each command (17 s plus the transition time) that the light followed, and sends the command again if it did not
+`options` | True | list | False | v1.1.5 | Can contain exclude_from_custom to exclude the room from custom mode, night_motion to allow motion detection during night, dim_while_motion, and verify_if_executed. With verify_if_executed Lightwand checks a few seconds after each command (17 s plus the transition time) that the light followed, and sends the same command again if it did not (up to 3 times per command, then a WARNING is logged and the room waits for the next command)
 `json_path` | True | string | | v1.0.0 | Use Json for persistency when restarted. Adds 'your_room_name' + '.json' to the json_path
 `OutLux_sensor` | True | sensor | | v1.0.0 | Sensor for Lux detection
 `OutLuxMQTT` | True | MQTT sensor | | v1.0.0 | Lux detection via MQTT
