@@ -1499,7 +1499,6 @@ class Light:
                 if 'brightness' in self.current_light_data:
                     diff = abs(self.brightness - self.current_light_data['brightness'])
                 if diff > 15 :
-                    self.ADapi.log(f"Need to execute turn on {self.lights[0]} with brightness {self.brightness}. Light Data: {self.current_light_data}") ###
                     sent_before = self.on_commands_sent
                     if self.motion:
                         self.setMotion()
@@ -1511,7 +1510,6 @@ class Light:
                 else:
                     self.verify_retries = 0
             elif self.is_on is not True:
-                self.ADapi.log(f"Need to execute turn on {self.lights[0]} without light_data.") ###
                 if self.motion:
                     self.setMotion()
                 else:
@@ -1531,7 +1529,6 @@ class Light:
             self.ADapi.log(f"{self.lights[0]} did not follow the command after {self.verify_retries} resends. Giving up until next command.", level = 'WARNING')
             return
         self.verify_retries += 1
-        self.ADapi.log(f"Resending command to {self.lights[0]} (try {self.verify_retries}/3): {self.current_light_data}") ###
         self.turn_on_lights(light_data = self.current_light_data, force = True)
 
 
