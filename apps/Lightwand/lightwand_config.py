@@ -85,33 +85,40 @@ class LightProperties:
             return self.brightness
         return 0
 
+_LIGHT_PROPERTY_KEYS = frozenset(LightProperties.__dataclass_fields__)
+_AUTOMATION_DEFAULTS = {
+    'time': '00:00:00',
+    'orLater': None,
+    'stoptime': '00:00:00',
+    'dimrate': None,
+    'fixed': False,
+}
+
 @dataclass(init=False)
 class Automation:
+    """ One entry of an automations / motionlights list. The YAML entry mixes the keys of the entry
+    itself (time, orLater, dimrate, fixed) with the keys of LightProperties (state, light_data, offset, ...).
+    Unknown keys are ignored. """
+
     time: str = '00:00:00'
-    state: State = 'none'
     orLater: Optional[str] = None
-    stoptime: str = '00:00:00'
+    stoptime: str = '00:00:00'      # accepted, never read
     dimrate: Optional[int] = None
     fixed: bool = False
 
     light_properties: LightProperties = field(default_factory=LightProperties, init=False)
 
     def __init__(self, **kwargs):
-        auto_kwargs, lm_kwargs = {}, {}
-        for k, v in kwargs.items():
-            if k in Automation.__dataclass_fields__:
-                auto_kwargs[k] = v
-            if k in LightProperties.__dataclass_fields__:
-                lm_kwargs[k] = v
+        for name, default in _AUTOMATION_DEFAULTS.items():
+            setattr(self, name, kwargs.get(name, default))
+        self.light_properties = LightProperties(
+            **{k: v for k, v in kwargs.items() if k in _LIGHT_PROPERTY_KEYS}
+        )
 
-        object.__setattr__(self, 'time', auto_kwargs.get('time', '00:00:00'))
-        object.__setattr__(self, 'state', auto_kwargs.get('state', 'none'))
-        object.__setattr__(self, 'orLater', auto_kwargs.get('orLater'))
-        object.__setattr__(self, 'stoptime', auto_kwargs.get('stoptime', '00:00:00'))
-        object.__setattr__(self, 'dimrate', auto_kwargs.get('dimrate'))
-        object.__setattr__(self, 'fixed', auto_kwargs.get('fixed', False))
-
-        self.light_properties = LightProperties(**lm_kwargs)
+    @property
+    def state(self) -> State:
+        """ The state of the entry. Stored once, in light_properties. """
+        return self.light_properties.state
 
 @dataclass
 class LightSpec:
