@@ -298,6 +298,10 @@ Nothing has to change in your YAML: every new option is optional and the default
 - A bed that is occupied now also holds `away` until the bed is exited (see Bed Sensors below).  
 - A broken or missing mode file no longer stops the room from starting.  
 - The default of `delay` for motion sensors and presence trackers is `0`, which is what the code always used.  
+- `state: manual` now really means no interaction: no on/off from motion, and no turn off when lux or conditions fail. Manual wins over `motionlights`.  
+- Rooms with `exclude_from_custom` (and bedroom/outdoor rooms) still ignore a house-wide `custom` or `wash`, but now accept `custom_<room>` / `wash_<room>` and the modes from the room's own `selector_input`.  
+- With `verify_if_executed`, a light that did not follow the command is sent the command again (at most 3 times, then one warning).  
+- An outdoor lux change that arrives during the 2 minute reaction limit or a mode delay is applied when it ends, instead of being lost.  
 New optional keys: `settle_time` (per light), `night_lock_start` and `night_lock_end` (room), and `any` / `all` as the first item in `conditions` / `keep_on_conditions`.  
 
 ## 📈 Configuring Light Behavior
