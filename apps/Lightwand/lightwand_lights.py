@@ -28,6 +28,52 @@ def _split_condition_marker(conditions, default_any: bool) -> Tuple[bool, list]:
         return items.pop(0).strip().lower() == 'any', items
     return default_any, items
 
+# Attribute groups for lights that take one attribute per command (IKEA). Keys not listed here
+# (state, effect, ON, ...) are sent with the first step.
+_BRIGHTNESS_KEYS = frozenset((
+    'brightness', 'brightness_pct', 'brightness_step', 'brightness_step_pct', 'value',
+))
+_COLOUR_KEYS = frozenset((
+    'color_temp', 'color_temp_kelvin', 'kelvin', 'xy_color', 'hs_color', 'rgb_color',
+    'rgbw_color', 'rgbww_color', 'color_name', 'color', 'white',
+))
+
+def _split_light_data(light_data: dict) -> List[dict]:
+    """ Splits light_data into one dict per attribute group (brightness, colour), in the order the
+    groups first appear in light_data. 'transition' is added to every step, other keys ride with
+    the first step. Data with at most one group is returned as one step, unchanged. """
+
+    groups: List[Tuple[str, dict]] = []
+    extra: dict = {}
+    for key, value in light_data.items():
+        if key == 'transition':
+            continue
+        if key in _BRIGHTNESS_KEYS:
+            group = 'brightness'
+        elif key in _COLOUR_KEYS:
+            group = 'colour'
+        else:
+            extra[key] = value
+            continue
+        for name, data in groups:
+            if name == group:
+                data[key] = value
+                break
+        else:
+            groups.append((group, {key: value}))
+
+    if len(groups) <= 1:
+        return [light_data]
+
+    steps: List[dict] = []
+    for i, (_, data) in enumerate(groups):
+        step = dict(extra) if i == 0 else {}
+        step.update(data)
+        if 'transition' in light_data:
+            step['transition'] = light_data['transition']
+        steps.append(step)
+    return steps
+
 def _is_zwave_topic(topic: str) -> bool:
     """ Z-Wave style MQTT topics. Everything else is treated as Zigbee2MQTT style. """
 
@@ -1330,7 +1376,7 @@ class Light:
                     ))
             if self.verify_if_executed:
                 cancel_timer_handler(ADapi = self.ADapi, handler = self.check_if_on_executed_handler)
-                self.check_if_on_executed_handler = self.ADapi.run_in(self._check_if_on_executed, 17 + int(self.transition_time))
+                self.check_if_on_executed_handler = self.ADapi.run_in(self._check_if_on_executed, self._verify_delay())
         elif not light_data and not self.automation_set:
             if self.is_on is True and self.is_turned_on_by_automation is True:
                 self.automation_set = True
@@ -1364,7 +1410,7 @@ class Light:
                 self._send(light, {})
         if self.verify_if_executed:
             cancel_timer_handler(ADapi = self.ADapi, handler = self.check_if_on_executed_handler)
-            self.check_if_on_executed_handler = self.ADapi.run_in(self._check_if_on_executed, 17 + int(self.transition_time))
+            self.check_if_on_executed_handler = self.ADapi.run_in(self._check_if_on_executed, self._verify_delay())
 
     def turn_off_lights(self) -> None:
         """ Turns off lights.
@@ -1435,6 +1481,11 @@ class Light:
             self.ADapi.log(f"light_data must be a dict, got {type(data)!r} for {self.lights[0]} with data {data}", level = 'WARNING')
             raise TypeError
         return data
+
+    def _verify_delay(self) -> int:
+        """ Seconds to wait before checking that the light followed the last on-command. """
+
+        return 17 + int(self.transition_time)
 
     def _check_if_on_executed(self, **kwargs) -> None:
         """ Check if light has received update. If the light did not follow, re-evaluate the mode
@@ -1639,7 +1690,7 @@ class MQTTLight(Light):
                     )
             if self.verify_if_executed:
                 cancel_timer_handler(ADapi = self.ADapi, handler = self.check_if_on_executed_handler)
-                self.check_if_on_executed_handler = self.ADapi.run_in(self._check_if_on_executed, 17 + int(self.transition_time))
+                self.check_if_on_executed_handler = self.ADapi.run_in(self._check_if_on_executed, self._verify_delay())
 
         elif not light_data and not self.automation_set:
             if self.is_on is True and self.is_turned_on_by_automation is True:
@@ -1681,7 +1732,7 @@ class MQTTLight(Light):
                 )
         if self.verify_if_executed:
             cancel_timer_handler(ADapi = self.ADapi, handler = self.check_if_on_executed_handler)
-            self.check_if_on_executed_handler = self.ADapi.run_in(self._check_if_on_executed, 17 + int(self.transition_time))
+            self.check_if_on_executed_handler = self.ADapi.run_in(self._check_if_on_executed, self._verify_delay())
 
     def _send(self, light: str, light_data: dict) -> None:
         """ Publishes one turn on command to one light. """
@@ -1870,3 +1921,47 @@ class ToggleLight(Light):
             toggle_bulb = self.current_toggle
             self.current_toggle = 0
             self.calculateToggles(toggle_bulb = toggle_bulb)
+
+
+class SequencedSendMixin:
+    """ For bulbs that ignore a transition when brightness and colour come in one command (IKEA):
+    each on-command is split into one command per attribute group in the order given in
+    light_data. The next step is sent after transition + 1 seconds. Steps that have not been sent
+    are cancelled by a new command or an off (pending_command_handlers), and skipped when the light
+    is no longer driven by the automation (manual override). """
+
+    def _send(self, light: str, light_data: dict) -> None:
+        steps = _split_light_data(light_data)
+        super()._send(light, steps[0])
+        gap = self._step_gap(light_data)
+        for i, step in enumerate(steps[1:], start = 1):
+            self.pending_command_handlers.append(
+                self.ADapi.run_in(self._send_next_step, gap * i, light = light, light_data = step)
+            )
+
+    def _send_next_step(self, **kwargs) -> None:
+        if self.manual_override or self.is_turned_on_by_automation is not True:
+            return
+        super()._send(kwargs['light'], kwargs['light_data'])
+
+    @staticmethod
+    def _step_gap(light_data: dict) -> int:
+        try:
+            transition = max(0, int(float(light_data.get('transition', 0) or 0)))
+        except (TypeError, ValueError):
+            transition = 0
+        return transition + 1
+
+    def _verify_delay(self) -> int:
+        """ Wait until the last step has had time to finish. """
+
+        steps = len(_split_light_data(self.current_light_data or {}))
+        return super()._verify_delay() + (steps - 1) * self._step_gap(self.current_light_data or {})
+
+
+class IKEALight(SequencedSendMixin, Light):
+    """ Home Assistant light that gets one attribute per command (IKEALights). """
+
+
+class IKEAMQTTLight(SequencedSendMixin, MQTTLight):
+    """ Zigbee2MQTT light that gets one attribute per command (IKEAMQTTLights). """

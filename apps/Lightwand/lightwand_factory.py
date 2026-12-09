@@ -3,6 +3,8 @@ from lightwand_config import LightSpec
 from lightwand_lights import Light
 from lightwand_lights import MQTTLight
 from lightwand_lights import ToggleLight
+from lightwand_lights import IKEALight
+from lightwand_lights import IKEAMQTTLight
 
 def build_light(api,
                 spec: LightSpec,
@@ -16,7 +18,8 @@ def build_light(api,
                 take_manual_control,
                 verify_if_executed,
                 random_turn_on_delay,
-                weather) -> Light:
+                weather,
+                ikea: bool = False) -> Light:
 
     light_spec = {
         'lights': spec.lights,
@@ -40,7 +43,8 @@ def build_light(api,
     }
 
     if mqtt_plugin is not None:
-        return MQTTLight(api,
+        mqtt_class = IKEAMQTTLight if ikea else MQTTLight
+        return mqtt_class(api,
             **light_spec,
             MQTT_namespace=mqtt_namespace,
             mqtt_plugin=mqtt_plugin,
@@ -54,5 +58,8 @@ def build_light(api,
             toggle_speed=spec.toggle_speed,
             prewait_toggle=spec.prewait_toggle,
         )
+
+    if ikea:
+        return IKEALight(api, **light_spec)
 
     return Light(api, **light_spec)

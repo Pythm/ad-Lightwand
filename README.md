@@ -51,7 +51,7 @@ your_room_name:
 ## 🎯 Configuration Overview  
 
 ### 📌 Lights Configuration  
-Define lights using `Lights`, `MQTTLights`, or `ToggleLights`.
+Define lights using `Lights`, `MQTTLights`, `ToggleLights`, `IKEALights` or `IKEAMQTTLights`.
 
 > [!TIP]
 > You can configure multiple lights under each `-lights:` but look into creating groups in your controller, for a better network health.
@@ -87,6 +87,24 @@ ToggleLights:
           toggle: 3
 ```
 Toggle lights does not support motion or time based automations, only a mode with a toggle. If you need motion use Light with only on/off.
+
+#### ✅ `IKEALights` and `IKEAMQTTLights` (One Attribute per Command)  
+Some bulbs, for example IKEA Trådfri, ignore the `transition` when brightness and colour come in the same command. Put them in `IKEALights` (Home Assistant entities) or `IKEAMQTTLights` (MQTT, like `MQTTLights`) and Lightwand sends brightness and colour as separate commands. The options are the same as for `Lights` / `MQTTLights`.
+```yaml
+IKEAMQTTLights:
+  - lights:
+    - zigbee2mqtt/IkeaBulb
+    automations:
+      - time: '18:00:00'
+        light_data:
+          brightness: 230
+          color_temp: 404
+          transition: 3
+```
+- The commands go in the order you write the keys in `light_data`. The example sets brightness 230 first, and colour temperature 404 four seconds later. Write `color_temp` above `brightness` to set the colour first.
+- `transition` is sent with every command. The next command waits `transition` + 1 second, so the bulb has finished the last one. Without `transition` the gap is 1 second.
+- Brightness keys (`brightness`, `brightness_pct`, `value`) form one command and colour keys (`color_temp`, `color_temp_kelvin`, `xy_color`, `hs_color`, `rgb_color`, `color`, ...) another. Other keys, such as `state` or `effect`, go with the first command. `light_data` with only brightness or only colour is sent as one command.
+- A new command, turning the light off, or a manual change detected by `take_manual_control` cancels the commands that have not been sent yet.
 
 ---
 
@@ -272,6 +290,7 @@ Nothing has to change in your YAML: every new option is optional and the default
 - A mode with only `motionlights` keeps turning the light off when there is no motion, also after midnight.  
 - A scheduled time only runs for the list that is active (normal automations, motion or the current mode), and a `turn_off` at `00:00:00` that you define yourself is now carried out at midnight.  
 - MQTT lights work with any base topic, not only `zigbee2mqtt/...`.  
+- New light lists `IKEALights` and `IKEAMQTTLights` for bulbs that need brightness and colour in separate commands (see Lights Configuration).  
 - Conditions and constraints use a stricter, safer evaluator. Read-only calls on `self` and `self.ADapi` (`get_*`, `now_is_between`, `sun_up` ...) work as before. A condition that calls anything else, or uses an unknown name, counts as **false** and logs one warning.  
 - A tracker that becomes `unavailable` or `unknown` no longer sets the room to `away`.  
 - `prevent_off_to_automagical` also stops `morning`.  
@@ -950,6 +969,8 @@ key | optional | type | default | introduced in | description
 `Lights` | True | list | | v1.0.0 | HA lights
 `MQTTLights` | True | list | | v1.1.0 | MQTT lights
 `ToggleLights` | True | list | | v1.0.0 | Use ToggleLights instead of Lights for bulbs/lights that dim with toggle
+`IKEALights` | True | list | | v2.4.0 | HA lights that get brightness and colour as separate commands (IKEA Trådfri)
+`IKEAMQTTLights` | True | list | | v2.4.0 | MQTT lights that get brightness and colour as separate commands (IKEA Trådfri)
 `listen_sensors` | True | list | | v1.1.0 | List of sensors to listen to state change for updating light
 `mode_turn_off_delay` | True | int | | v1.3.1 | Add delay to turn on and off
 `mode_turn_on_delay` | True | int | | v1.3.1 | Add delay to turn on and off
