@@ -3,7 +3,7 @@
     @Pythm / https://github.com/Pythm
 """
 
-__version__ = "2.4.0"
+__version__ = "2.4.1"
 
 from appdaemon.plugins.hass.hassapi import Hass
 import json
@@ -509,6 +509,7 @@ class Room(Hass):
                 self.roomtype == 'bedroom' and
                 self.now_is_between(self.night_lock_start, self.night_lock_end)
             ):
+                self.log(f"Night lock: {self.name} stays in night, ignores {modename}") ###
                 return
             # Waiting for bedsensors to be empty before ending night
             if (
@@ -693,6 +694,7 @@ class Room(Hass):
         if self._bed_occupied():
             return
         modename = self.getOutOfBedMode or translations.automagical
+        self.log(f"Bed exited: {self.name} changes to {modename}") ###
         self._cancel_bed_wait()
 
         self.LIGHT_MODE = modename
@@ -716,6 +718,7 @@ class Room(Hass):
         """ Room stays in night until the bed is exited, then applies *modename* (newest wins). """
 
         self._cancel_bed_wait()
+        self.log(f"Bed occupied: {self.name} stays in night, {modename} waits until the bed is exited") ###
         for sensor in self.bed_sensors:
             sensor.handler = self.listen_state(
                 self.out_of_bed,
