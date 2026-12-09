@@ -8,7 +8,7 @@ __version__ = "2.4.1"
 from appdaemon.plugins.hass.hassapi import Hass
 import json
 import os
-from typing import List, Iterable, Set
+from typing import Set
 
 from translations_lightmodes import translations
 from weather_data import OutdoorWeather
@@ -16,11 +16,7 @@ from weather_data import OutdoorWeather
 from lightwand_utils import _parse_mode_and_room, cancel_timer_handler, cancel_listen_handler
 from lightwand_builder import _convert_dict_to_light_spec
 from lightwand_factory import build_light
-from lightwand_config import LightSpec, Sensor
-
-from lightwand_lights import Light
-from lightwand_lights import MQTTLight
-from lightwand_lights import ToggleLight
+from lightwand_config import Sensor
 
 from ast_evaluator import safe_eval_logged
 

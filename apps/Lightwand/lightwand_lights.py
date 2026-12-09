@@ -12,7 +12,7 @@ from translations_lightmodes import translations
 from lightwand_config import LightMode, Automation, LightProperties
 from lightwand_utils import cancel_timer_handler
 
-from ast_evaluator import safe_eval, safe_eval_logged
+from ast_evaluator import safe_eval_logged
 
 _CONDITION_MARKERS = ('any', 'all')
 

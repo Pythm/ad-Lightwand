@@ -1,4 +1,4 @@
-from typing import List, Any, Dict, Optional
+from typing import List, Any, Optional
 from lightwand_config import LightSpec, Automation, LightProperties, LightMode
 import copy
 

@@ -1,4 +1,3 @@
-from typing import List
 from lightwand_config import LightSpec
 from lightwand_lights import Light
 from lightwand_lights import MQTTLight

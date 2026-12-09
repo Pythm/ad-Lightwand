@@ -4,7 +4,6 @@
 from __future__ import annotations
 import json
 from pathlib import Path
-from typing import Dict
 from pydantic import BaseModel, ValidationError, Field, root_validator
 
 class ModeTranslation(BaseModel):
