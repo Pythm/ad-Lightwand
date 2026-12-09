@@ -6,6 +6,7 @@
 __version__ = "2.4.1"
 
 from appdaemon.plugins.hass.hassapi import Hass
+from dataclasses import replace
 import json
 import os
 from typing import Set
@@ -15,8 +16,8 @@ from weather_data import OutdoorWeather
 
 from lightwand_utils import _parse_mode_and_room, cancel_timer_handler, cancel_listen_handler
 from lightwand_builder import _convert_dict_to_light_spec
-from lightwand_factory import build_light
-from lightwand_config import Sensor
+from lightwand_factory import make_light
+from lightwand_config import RoomOptions, Sensor
 
 from ast_evaluator import safe_eval_logged
 
@@ -186,21 +187,25 @@ class Room(Hass):
             ('IKEAMQTTLights', {'mqtt_plugin': self.mqtt, 'ikea': True}),
             ('IKEALights', {'ikea': True}),
         )
+        room_options = RoomOptions(
+            hass_namespace = self.HASS_namespace,
+            mqtt_namespace = MQTT_namespace,
+            night_motion = night_motion,
+            dim_while_motion = dim_while_motion,
+            take_manual_control = take_manual_control,
+            verify_if_executed = verify_if_executed,
+            random_turn_on_delay = random_turn_on_delay,
+            adaptive_switch = adaptive_switch,
+            adaptive_sleep_mode = adaptive_sleep_mode,
+        )
         for key, kind in light_lists:
             for raw in self.args.get(key, []):
                 light = self._build_light_from_yaml(
                     raw = raw,
+                    room = room_options,
                     mqtt_plugin = kind.get('mqtt_plugin'),
                     toggle = kind.get('toggle', False),
                     ikea = kind.get('ikea', False),
-                    mqtt_namespace = MQTT_namespace,
-                    adaptive_switch = adaptive_switch,
-                    adaptive_sleep_mode = adaptive_sleep_mode,
-                    night_motion = night_motion,
-                    dim_while_motion = dim_while_motion,
-                    take_manual_control = take_manual_control,
-                    verify_if_executed = verify_if_executed,
-                    random_turn_on_delay = random_turn_on_delay,
                 )
                 if light is not None:
                     self.roomlight.append(light)
@@ -300,11 +305,10 @@ class Room(Hass):
                 self._process_sensor(sensor, motion_data)
 
 
-    def _build_light_from_yaml(self, raw: dict, mqtt_plugin, toggle: bool, ikea: bool,
-                               mqtt_namespace: str, adaptive_switch, adaptive_sleep_mode,
-                               night_motion, dim_while_motion, take_manual_control,
-                               verify_if_executed, random_turn_on_delay):
+    def _build_light_from_yaml(self, raw: dict, room: RoomOptions, mqtt_plugin = None,
+                               toggle: bool = False, ikea: bool = False):
         """ Builds one light from a MQTTLights / Lights / ToggleLights / IKEA*Lights entry.
+        *room*: the options every light of the room gets.
         Returns None when enable_light_control says the light is not to be controlled. """
 
         if 'enable_light_control' in raw:
@@ -319,22 +323,13 @@ class Room(Hass):
             spec.toggle_speed = raw.get('toggle_speed', 1)
             spec.prewait_toggle = raw.get('prewait_toggle', 0)
             # Toggle lights have no brightness to check
-            take_manual_control = False
-            verify_if_executed = False
-        return build_light(api = self,
-                           spec = spec,
-                           mqtt_namespace = mqtt_namespace,
-                           hass_namespace = self.HASS_namespace,
-                           mqtt_plugin = mqtt_plugin,
-                           adaptive_switch = adaptive_switch,
-                           adaptive_sleep_mode = adaptive_sleep_mode,
-                           night_motion = night_motion,
-                           dim_while_motion = dim_while_motion,
-                           take_manual_control = take_manual_control,
-                           verify_if_executed = verify_if_executed,
-                           random_turn_on_delay = random_turn_on_delay,
-                           weather = self.weather,
-                           ikea = ikea)
+            room = replace(room, take_manual_control = False, verify_if_executed = False)
+        return make_light(api = self,
+                          spec = spec,
+                          room = room,
+                          weather = self.weather,
+                          mqtt_plugin = mqtt_plugin,
+                          ikea = ikea)
 
     def _parse_bed_sensors(self):
         raw = self.args.get('bed_sensors', [])

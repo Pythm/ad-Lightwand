@@ -6,10 +6,10 @@ import bisect
 import math
 import copy
 
-from typing import List, Tuple, Optional, Set, Union
+from typing import List, Tuple, Optional, Set
 
 from translations_lightmodes import translations
-from lightwand_config import LightMode, Automation, LightProperties
+from lightwand_config import LightMode, Automation, LightProperties, LightConfig
 from lightwand_utils import cancel_timer_handler
 
 from ast_evaluator import safe_eval_logged
@@ -82,53 +82,35 @@ def _is_zwave_topic(topic: str) -> bool:
 class Light:
     """ Parent class for lights. """
 
-    def __init__(self,
-                 api,
-                 lights: List[str],
-                 light_modes: Optional[List[LightMode]],
-                 automations: Optional[List[Automation]],
-                 motionlight: Optional[Union[List[Automation], LightProperties]],
-                 lux_constraint: Optional[float],
-                 room_lux_constraint: Optional[float],
-                 conditions: List[str],
-                 keep_on_conditions: List[str],
-                 HASS_namespace: str,
-                 night_motion: str,
-                 dim_while_motion: bool,
-                 take_manual_control: bool,
-                 verify_if_executed: bool,
-                 random_turn_on_delay: int,
-                 adaptive_switch: Optional[str],
-                 adaptive_sleep_mode: Optional[str],
-                 weather,
-                 settle_time: int = 15):
+    def __init__(self, api, config: LightConfig, weather):
 
         self.ADapi = api
-        self.HASS_namespace = HASS_namespace
+        self._config = config
+        self.HASS_namespace = config.HASS_namespace
         try:
-            self.settle_time:int = max(0, int(settle_time))
+            self.settle_time:int = max(0, int(config.settle_time))
         except (TypeError, ValueError):
             self.settle_time:int = 15
 
-        self.lights = lights
-        self.light_modes = light_modes or []
+        self.lights = config.lights
+        self.light_modes = config.light_modes or []
         self.light_modes_by_name: dict[str, LightMode] = {
             lm.mode: lm for lm in self.light_modes
         }
 
-        self.automations = automations or None
-        self.motionlight = motionlight or None
-        self.lux_constraint = lux_constraint
-        self.room_lux_constraint = room_lux_constraint
-        self.conditions = conditions
-        self.keep_on_conditions = keep_on_conditions
-        self.night_motion = night_motion
-        self.dim_while_motion = dim_while_motion
-        self.take_manual_control = take_manual_control
-        self.verify_if_executed = verify_if_executed
-        self.random_turn_on_delay = random_turn_on_delay
-        self.adaptive_switch = adaptive_switch
-        self.adaptive_sleep_mode = adaptive_sleep_mode
+        self.automations = config.automations or None
+        self.motionlight = config.motionlight or None
+        self.lux_constraint = config.lux_constraint
+        self.room_lux_constraint = config.room_lux_constraint
+        self.conditions = config.conditions
+        self.keep_on_conditions = config.keep_on_conditions
+        self.night_motion = config.night_motion
+        self.dim_while_motion = config.dim_while_motion
+        self.take_manual_control = config.take_manual_control
+        self.verify_if_executed = config.verify_if_executed
+        self.random_turn_on_delay = config.random_turn_on_delay
+        self.adaptive_switch = config.adaptive_switch
+        self.adaptive_sleep_mode = config.adaptive_sleep_mode
         self.weather = weather
 
         self.has_adaptive_state:bool = False
@@ -159,12 +141,12 @@ class Light:
             self.dimmable_light = True
             self.ADapi.listen_state(self.BrightnessUpdated, self.lights[0],
                 attribute = 'brightness',
-                namespace = HASS_namespace
+                namespace = self.HASS_namespace
             )
             try:
                 self.brightness = int(self.ADapi.get_state(self.lights[0],
                     attribute = 'brightness',
-                    namespace = HASS_namespace)
+                    namespace = self.HASS_namespace)
                 )
             except TypeError:
                 self.brightness = 0
@@ -173,9 +155,9 @@ class Light:
             # duration is a settle time: the state is only trusted once it is stable.
             self.ADapi.listen_state(self.update_isOn_lights, self.lights[0],
                 duration = self.settle_time,
-                namespace = HASS_namespace
+                namespace = self.HASS_namespace
             )
-            self.is_on = self.ADapi.get_state(self.lights[0], namespace = HASS_namespace) == 'on'
+            self.is_on = self.ADapi.get_state(self.lights[0], namespace = self.HASS_namespace) == 'on'
         self.is_turned_on_by_automation = self.is_on
 
         # ----- Lists with a user defined 'turn_off' at midnight get a timer at 00:00:00.
@@ -1576,33 +1558,13 @@ class Light:
 class MQTTLight(Light):
     """ Child class for lights to control lights directly over MQTT """
 
-    def __init__(self,
-                 api,
-                 lights: List[str],
-                 light_modes: Optional[List],
-                 automations: Optional[List],
-                 motionlight: Optional[List],
-                 lux_constraint: Optional[float],
-                 room_lux_constraint: Optional[float],
-                 conditions: List[str],
-                 keep_on_conditions: List[str],
-                 HASS_namespace: str,
-                 night_motion: str,
-                 dim_while_motion: bool,
-                 take_manual_control: bool,
-                 verify_if_executed: bool,
-                 random_turn_on_delay: int,
-                 adaptive_switch: Optional[str],
-                 adaptive_sleep_mode: Optional[str],
-                 weather,
-                 MQTT_namespace: str,
-                 mqtt_plugin,
-                 settle_time: int = 15):
+    def __init__(self, api, config: LightConfig, weather, mqtt_plugin):
 
         self.mqtt = mqtt_plugin
-        self.MQTT_namespace = MQTT_namespace
+        self.MQTT_namespace = config.MQTT_namespace
 
-        for light in lights:
+        # Subscribed before the common setup, as the order has always been
+        for light in config.lights:
             light_topic:str = light
             self.mqtt.mqtt_subscribe(light_topic, namespace = self.MQTT_namespace)
             self.mqtt.listen_event(self.light_event_MQTT, 'MQTT_MESSAGE',
@@ -1610,25 +1572,7 @@ class MQTTLight(Light):
                 namespace = self.MQTT_namespace
             )
 
-        super().__init__(api,
-                         lights,
-                         light_modes,
-                         automations,
-                         motionlight,
-                         lux_constraint,
-                         room_lux_constraint,
-                         conditions,
-                         keep_on_conditions,
-                         HASS_namespace,
-                         night_motion,
-                         dim_while_motion,
-                         take_manual_control,
-                         verify_if_executed,
-                         random_turn_on_delay,
-                         adaptive_switch,
-                         adaptive_sleep_mode,
-                         weather,
-                         settle_time = settle_time)
+        super().__init__(api, config, weather)
 
     def light_event_MQTT(self, event_name, data, **kwargs) -> None:
         """ Listens to updates to MQTT lights. """
@@ -1794,59 +1738,18 @@ class MQTTLight(Light):
 class ToggleLight(Light):
     """ Child class for lights to control lights that dim by toggle """
 
-    def __init__(self,
-                 api,
-                 lights: List[str],
-                 light_modes: Optional[List],
-                 automations: Optional[List],
-                 motionlight: Optional[List],
-                 lux_constraint: Optional[float],
-                 room_lux_constraint: Optional[float],
-                 conditions: List[str],
-                 keep_on_conditions: List[str],
-                 HASS_namespace: str,
-                 night_motion: str,
-                 dim_while_motion: bool,
-                 take_manual_control: bool,
-                 verify_if_executed: bool,
-                 random_turn_on_delay: int,
-                 adaptive_switch: Optional[str],
-                 adaptive_sleep_mode: Optional[str],
-                 weather,
-                 toggle: int,
-                 num_dim_steps: int,
-                 toggle_speed: int,
-                 prewait_toggle: int,
-                 settle_time: int = 15):
+    def __init__(self, api, config: LightConfig, weather):
 
         self.current_toggle:int = 0
-        self.toggle_lightbulb:int = toggle * 2 - 1
-        self.fullround_toggle:int = num_dim_steps * 2
+        self.toggle_lightbulb:int = config.toggle * 2 - 1
+        self.fullround_toggle:int = config.num_dim_steps * 2
         try:
-            self.toggle_speed = float(toggle_speed)
+            self.toggle_speed = float(config.toggle_speed)
         except(ValueError, TypeError):
             self.toggle_speed:float = 1
-        self.prewait_toggle:float = prewait_toggle  
+        self.prewait_toggle:float = config.prewait_toggle
 
-        super().__init__(api,
-                         lights,
-                         light_modes,
-                         automations,
-                         motionlight,
-                         lux_constraint,
-                         room_lux_constraint,
-                         conditions,
-                         keep_on_conditions,
-                         HASS_namespace,
-                         night_motion,
-                         dim_while_motion,
-                         take_manual_control,
-                         verify_if_executed,
-                         random_turn_on_delay,
-                         adaptive_switch,
-                         adaptive_sleep_mode,
-                         weather,
-                         settle_time = settle_time)
+        super().__init__(api, config, weather)
 
         if self.is_on:
             self.current_toggle = self.toggle_lightbulb 

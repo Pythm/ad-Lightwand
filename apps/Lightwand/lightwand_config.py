@@ -134,3 +134,51 @@ class LightSpec:
     adaptive_switch: Optional[str] = None
     adaptive_sleep_mode: Optional[str] = None
     settle_time: int = 15                 # seconds the on/off state must be stable before it is trusted
+    # ToggleLights only. Set by the room, not read from the light dict by the builder.
+    toggle: Optional[int] = None
+    num_dim_steps: Optional[int] = None
+    toggle_speed: Optional[float] = None
+    prewait_toggle: Optional[float] = None
+
+@dataclass
+class RoomOptions:
+    """ What every light of a room gets from the configuration of the room. """
+
+    hass_namespace: str = 'default'
+    mqtt_namespace: str = 'mqtt'
+    night_motion: bool = False
+    dim_while_motion: bool = False
+    take_manual_control: bool = False
+    verify_if_executed: bool = False
+    random_turn_on_delay: int = 0
+    adaptive_switch: Optional[str] = None
+    adaptive_sleep_mode: Optional[str] = None
+
+@dataclass
+class LightConfig:
+    """ Everything one light is built from: its LightSpec with the options of the light applied
+    over the options of the room. Made by lightwand_factory.resolve_light_config. """
+
+    lights: List[str]
+    light_modes: Optional[List[LightMode]] = None
+    automations: Optional[List[Automation]] = None
+    motionlight: Optional[Union[List[Automation], LightProperties]] = None
+    lux_constraint: Optional[float] = None
+    room_lux_constraint: Optional[float] = None
+    conditions: Optional[List[str]] = None
+    keep_on_conditions: Optional[List[str]] = None
+    HASS_namespace: str = 'default'
+    MQTT_namespace: Optional[str] = None
+    night_motion: bool = False
+    dim_while_motion: bool = False
+    take_manual_control: bool = False
+    verify_if_executed: bool = False
+    random_turn_on_delay: int = 0
+    adaptive_switch: Optional[str] = None
+    adaptive_sleep_mode: Optional[str] = None
+    settle_time: int = 15
+    # ToggleLights only
+    toggle: Optional[int] = None
+    num_dim_steps: int = 3
+    toggle_speed: float = 1
+    prewait_toggle: float = 0
