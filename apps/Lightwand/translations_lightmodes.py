@@ -4,7 +4,7 @@
 from __future__ import annotations
 import json
 from pathlib import Path
-from pydantic import BaseModel, ValidationError, Field, root_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, Field, model_validator
 
 class ModeTranslation(BaseModel):
     MODE_CHANGE: str = Field(..., description="Event listen string")
@@ -30,19 +30,19 @@ class ModeTranslation(BaseModel):
     def normal(self) -> str: # read‑only, backward compatibility
         return self.automagical
 
-    class Config:
-        allow_population_by_field_name = True
-        extra = "ignore"
+    model_config = ConfigDict(extra='ignore', populate_by_name=True)
 
     # ----------  Accept an old "normal" key ----------
-    @root_validator(pre=True)
+    @model_validator(mode='before')
+    @classmethod
     def _map_old_normal(cls, values):
         """
         If the JSON contains "normal" (the old key), move it to the new
         field name `automagical`.  
         New JSON that already uses "automagical" is unaffected.
         """
-        if "normal" in values and "automagical" not in values:
+        if isinstance(values, dict) and "normal" in values and "automagical" not in values:
+            values = dict(values)
             values["automagical"] = values.pop("normal")
         return values
 
