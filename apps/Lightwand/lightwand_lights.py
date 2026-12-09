@@ -153,6 +153,7 @@ class Light:
         self.adjust_active:bool = False             # last evaluated state was 'adjust'
         self.adjust_args: Optional[tuple] = None
         self._warned_once: Set[str] = set()
+        self._parsed_times: dict = {}               # memo of _parse_time_cached
 
         if self.lights[0].startswith('light.'):
             self.dimmable_light = True
@@ -344,7 +345,7 @@ class Light:
                 if automation.time in scheduled:
                     continue
                 try:
-                    run_time = self.ADapi.parse_time(automation.time)
+                    run_time = self._parse_time_cached(automation.time)
                 except Exception as e:
                     self.ADapi.log(f"Not able to schedule {automation.time} for {self.lights[0]}: {e}", level = 'WARNING')
                     continue
@@ -382,8 +383,45 @@ class Light:
             self._warned_once.add(key)
             self.ADapi.log(msg, level = 'WARNING')
 
+    def _parse_time_cached(self, time_str):
+        """ ADapi.parse_time with a memo per time string, for the lookups that run on every evaluation.
+        The result is the same as parsing every time:
+        a clock time is parsed once. A sun relative time is parsed again when the next sunrise or sunset
+        has changed (AppDaemon answers for the next sun event), and when the clock has reached the
+        stored time. A string that does not parse raises as before and is not stored. """
+
+        if not isinstance(time_str, str):
+            return self.ADapi.parse_time(time_str)
+
+        if 'sunrise' not in time_str and 'sunset' not in time_str:
+            if time_str not in self._parsed_times:
+                self._parsed_times[time_str] = self.ADapi.parse_time(time_str)
+            return self._parsed_times[time_str]
+
+        try:
+            sun_events = (self.ADapi.sunrise(), self.ADapi.sunset())
+            now = self.ADapi.datetime()
+        except Exception:
+            # No sun times to compare with: parse as before
+            return self.ADapi.parse_time(time_str)
+        stored = self._parsed_times.get(time_str)
+        if stored is not None and stored[0] == sun_events and now < stored[2]:
+            return stored[1]
+        parsed = self.ADapi.parse_time(time_str)
+        try:
+            valid_until = datetime.combine(now.date(), parsed)
+            if valid_until <= now:
+                valid_until += timedelta(days = 1)
+            self._parsed_times[time_str] = (sun_events, parsed, valid_until)
+        except Exception:
+            self._parsed_times.pop(time_str, None)
+        return parsed
+
     def rundaily_Automation_Adjustments(self, kwargs) -> None:
         """ Adjusts solar based times in automations daily. """
+
+        # Only to keep the memo small: yesterday's sun times are never asked for again
+        self._parsed_times.clear()
 
         if self.automations:
             self.automations = copy.deepcopy(self.automations_original)
@@ -517,7 +555,7 @@ class Light:
         now_time_notAware = self.ADapi.time()
 
         times: List[datetime] = [
-            self.ADapi.parse_time(automation.time) for automation in automations
+            self._parse_time_cached(automation.time) for automation in automations
         ]
 
         idx = bisect.bisect_right(times, now_time_notAware) - 1
