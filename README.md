@@ -30,7 +30,7 @@ AppDaemon is a loosely coupled, multi-threaded, sandboxed Python execution envir
 
 ## 📦 Installation and Configuration
 
-1. Have Home Assistant and Appdaemon up and running
+1. Have Home Assistant and AppDaemon **4.5 or newer** up and running. Lightwand needs pydantic 2, which AppDaemon 4.5 and later include.
 
 2. `git clone` into your [AppDaemon](https://appdaemon.readthedocs.io/en/latest/) `apps` directory.
 2. Add configuration to a `.yaml` or `.toml` file to enable the `ElectricalManagement` module.
@@ -701,10 +701,13 @@ To define custom conditions, create a `listen_sensors` list for the sensors you 
 >   ```yaml
 >   keep_on_conditions:
 >     - all
->     - "self.get_state('input_boolean.guests') == 'on'"
->     - "self.now_is_between('18:00:00', '23:00:00')"
+>     - "self.ADapi.get_state('input_boolean.guests') == 'on'"
+>     - "self.ADapi.now_is_between('18:00:00', '23:00:00')"
 >   ```  
 > - Conditions are checked by a safe evaluator, not by Python `eval`. You can use `and`, `or`, `not`, comparisons including `in`, `is`, arithmetic (not `**`), `float()`, `int()`, `str()`, `len()` and similar, and read-only calls on `self` and `self.ADapi` such as `get_state`, `get_tracker_state`, `now_is_between`, `sun_up`. Calling services or anything starting with `_` is blocked. A condition that fails counts as `false` and is logged once as a warning.  
+> - What `self` is depends on where the expression is written:  
+>   - In a light's `conditions` and `keep_on_conditions`, `self` is the **light**. Use `self.ADapi.get_state(...)`, `self.ADapi.now_is_between(...)` and so on; `self.get_state(...)` does not exist on a light and counts as `false`.  
+>   - In the `constraints` of motion sensors, presence trackers and bed sensors, `self` is the **room** (an AppDaemon app), so both `self.get_state(...)` and `self.ADapi.get_state(...)` work.  
 
 ---
 
