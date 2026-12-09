@@ -82,9 +82,9 @@ ToggleLights:
     num_dim_steps: 3  # Steps in bulb dimming
     toggle_speed: 0.8 # Set time in seconds between each toggle
 
-      light_modes:
-        - mode: night
-          toggle: 3
+    light_modes:
+      - mode: night
+        toggle: 3
 ```
 Toggle lights does not support motion or time based automations, only a mode with a toggle. If you need motion use Light with only on/off.
 
@@ -105,6 +105,7 @@ IKEAMQTTLights:
 - `transition` is sent with every command. The next command waits `transition` + 1 second, so the bulb has finished the last one. Without `transition` the gap is 1 second.
 - Brightness keys (`brightness`, `brightness_pct`, `value`) form one command and colour keys (`color_temp`, `color_temp_kelvin`, `xy_color`, `hs_color`, `rgb_color`, `color`, ...) another. Other keys, such as `state` or `effect`, go with the first command. `light_data` with only brightness or only colour is sent as one command.
 - A new command, turning the light off, or a manual change detected by `take_manual_control` cancels the commands that have not been sent yet.
+- `IKEALights` are sent through Home Assistant's `light.turn_on`, so `light_data` uses Home Assistant keys (`xy_color: [0.15, 0.26]`, `color_temp_kelvin: 2475`). The Zigbee2MQTT keys (`color: {x: .., y: ..}`, `color_temp`) only work in `IKEAMQTTLights`.
 
 ---
 
