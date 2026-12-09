@@ -402,7 +402,7 @@ class Light:
     def rundaily_Automation_Adjustments(self, kwargs) -> None:
         """ Adjusts solar based times in automations daily. """
 
-        # Only to keep the memo small: yesterday's sun times are never asked for again
+        # Only to keep the memo small: times moved by 'orLater' are new strings every day
         self._parsed_times.clear()
 
         if self.automations:
@@ -536,7 +536,8 @@ class Light:
 
         now_time_notAware = self.ADapi.time()
 
-        times: List[datetime] = [
+        # Times of day (datetime.time)
+        times: list = [
             self._parse_time_cached(automation.time) for automation in automations
         ]
 
@@ -1279,7 +1280,7 @@ class Light:
                         mode.motionlights.brightness = newBrightness
 
     def setAdaptiveLightingOn(self) -> None:
-        """ Set Adaptive lighting to take control over brightness to on. """
+        """ Lets Adaptive lighting control the brightness (its manual control off). """
 
         if self.adaptive_switch is not None:
             self.ADapi.call_service('adaptive_lighting/set_manual_control',
@@ -1294,7 +1295,7 @@ class Light:
             )
 
     def setAdaptiveLightingOff(self) -> None:
-        """ Set Adaptive lighting to take control over brightness to on. """
+        """ Takes the brightness control back from Adaptive lighting (its manual control on). """
 
         if self.adaptive_switch is not None:
             self.ADapi.call_service('adaptive_lighting/set_manual_control',

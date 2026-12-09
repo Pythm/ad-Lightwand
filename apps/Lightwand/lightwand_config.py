@@ -130,7 +130,9 @@ class LightSpec:
     room_lux_constraint: Optional[float] = None
     conditions: Optional[List[str]] = None
     keep_on_conditions: Optional[List[str]] = None
-    options: Optional[List[str]] = None   # exclude_from_custom, night_motion, dim_while_motion
+    # night_motion, dim_while_motion, take_manual_control, verify_if_executed.
+    # A list in YAML; the builder turns it into {option: True}.
+    options: Optional[Dict[str, Any]] = None
     adaptive_switch: Optional[str] = None
     adaptive_sleep_mode: Optional[str] = None
     settle_time: int = 15                 # seconds the on/off state must be stable before it is trusted

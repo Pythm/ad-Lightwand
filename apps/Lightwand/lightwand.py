@@ -177,7 +177,7 @@ class Room(Hass):
         )
 
         self.listen_sensors = self.args.get('listen_sensors', [])
-        self.mediaplayers:dict = self.args.get('mediaplayers', [])
+        self.mediaplayers:list = self.args.get('mediaplayers', [])
 
         # (YAML key, light class options). The order is the order the lights are built in.
         light_lists = (
