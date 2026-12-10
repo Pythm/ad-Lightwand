@@ -304,6 +304,9 @@ Nothing has to change in your YAML: every new option is optional and the default
 - An outdoor lux change that arrives during the 2 minute reaction limit or a mode delay is applied when it ends, instead of being lost.  
 New optional keys: `settle_time` (per light), `night_lock_start` and `night_lock_end` (room), and `any` / `all` as the first item in `conditions` / `keep_on_conditions`.  
 
+#### Upgrading to Lightwand 2.4.1
+- Sunrise and sunset times are now calculated once per day from that day's sun times, so an entry like `sunset + 00:30:00` changes the light exactly at its time.  
+
 ## 📈 Configuring Light Behavior
 
 ### 🔁 Setting `light_data`

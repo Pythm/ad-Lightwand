@@ -136,6 +136,7 @@ class Light:
         self.adjust_args: Optional[tuple] = None
         self._warned_once: Set[str] = set()
         self._parsed_times: dict = {}               # memo of _parse_time_cached
+        self._sun_texts: dict = {}                  # today's clock time of a sun relative time -> its text in the YAML
 
         if self.lights[0].startswith('light.'):
             self.dimmable_light = True
@@ -366,44 +367,37 @@ class Light:
             self.ADapi.log(msg, level = 'WARNING')
 
     def _parse_time_cached(self, time_str):
-        """ ADapi.parse_time with a memo per time string, for the lookups that run on every evaluation.
-        The result is the same as parsing every time:
-        a clock time is parsed once. A sun relative time is parsed again when the next sunrise or sunset
-        has changed (AppDaemon answers for the next sun event), and when the clock has reached the
-        stored time. A string that does not parse raises as before and is not stored. """
+        """ ADapi.parse_time with a memo per clock time string, for the lookups that run on every evaluation.
+        The lists of the day only hold clock times: checkTimesinAutomations turns a sunrise / sunset
+        relative time into the clock time it has today. Anything else is parsed every time.
+        A string that does not parse raises as before and is not stored. """
 
-        if not isinstance(time_str, str):
+        if not isinstance(time_str, str) or 'sunrise' in time_str or 'sunset' in time_str:
             return self.ADapi.parse_time(time_str)
+        if time_str not in self._parsed_times:
+            self._parsed_times[time_str] = self.ADapi.parse_time(time_str)
+        return self._parsed_times[time_str]
 
-        if 'sunrise' not in time_str and 'sunset' not in time_str:
-            if time_str not in self._parsed_times:
-                self._parsed_times[time_str] = self.ADapi.parse_time(time_str)
-            return self._parsed_times[time_str]
+    def _sun_time_today(self, time_str):
+        """ A sunrise / sunset relative time as the clock time ('HH:MM:SS') it has TODAY.
+        Any other time is returned as it is.
+        AppDaemon's parse_time answers for tomorrow from the moment the time has passed today, so an entry
+        would look 'not started yet' when its own timer runs. Called once per day per entry, from
+        checkTimesinAutomations (start-up and the daily adjustment at 00:01). """
 
-        try:
-            sun_events = (self.ADapi.sunrise(), self.ADapi.sunset())
-            now = self.ADapi.datetime()
-        except Exception:
-            # No sun times to compare with: parse as before
-            return self.ADapi.parse_time(time_str)
-        stored = self._parsed_times.get(time_str)
-        if stored is not None and stored[0] == sun_events and now < stored[2]:
-            return stored[1]
-        parsed = self.ADapi.parse_time(time_str)
-        try:
-            valid_until = datetime.combine(now.date(), parsed)
-            if valid_until <= now:
-                valid_until += timedelta(days = 1)
-            self._parsed_times[time_str] = (sun_events, parsed, valid_until)
-        except Exception:
-            self._parsed_times.pop(time_str, None)
-        return parsed
+        if not isinstance(time_str, str) or ('sunrise' not in time_str and 'sunset' not in time_str):
+            return time_str
+        sun_today = self.ADapi.parse_datetime(time_str, today = True)
+        clock_str = str(sun_today.replace(microsecond = 0).time())
+        self._sun_texts[clock_str] = time_str
+        return clock_str
 
     def rundaily_Automation_Adjustments(self, kwargs) -> None:
         """ Adjusts solar based times in automations daily. """
 
-        # Only to keep the memo small: times moved by 'orLater' are new strings every day
+        # Only to keep the memos small: sun relative times and times moved by 'orLater' are new strings every day
         self._parsed_times.clear()
+        self._sun_texts.clear()
 
         if self.automations:
             self.automations = copy.deepcopy(self.automations_original)
@@ -437,6 +431,15 @@ class Light:
         if not automations:
             return
 
+        # ----- Sun relative times get the clock time they have today. From here on the list of the day
+        # only holds clock times; the text of the YAML is kept to know what follows sunrise / sunset.
+        yaml_times: dict = {}
+        for automation in automations:
+            yaml_times[id(automation)] = (automation.time, automation.orLater)
+            automation.time = self._sun_time_today(automation.time)
+            if automation.orLater:
+                automation.orLater = self._sun_time_today(automation.orLater)
+
         # ----- Check if a starttime at midnight is defined
         test_time = self.ADapi.parse_time('00:00:00')
         if test_time != self.ADapi.parse_time(automations[0].time):
@@ -448,15 +451,16 @@ class Light:
 
         # ----- Corrects times in automation
         for num, automation in enumerate(automations):
+            yaml_time, yaml_orLater = yaml_times.get(id(automation), (automation.time, automation.orLater))
             # ---- Handle `orLater` -------------------------------------------------
             if automation.orLater:
                 or_later_dt = self.ADapi.parse_datetime(automation.orLater, today=True)
                 time_dt = self.ADapi.parse_datetime(automation.time, today=True)
 
-                if automation.orLater.startswith('sunrise') or automation.time.startswith('sunrise'):
+                if yaml_orLater.startswith('sunrise') or yaml_time.startswith('sunrise'):
                     calculate_from_sunrise = True
                     calculate_from_sunset = False
-                elif automation.orLater.startswith('sunset') or automation.time.startswith('sunset'):
+                elif yaml_orLater.startswith('sunset') or yaml_time.startswith('sunset'):
                     calculate_from_sunrise = False
                     calculate_from_sunset = True
 
@@ -474,9 +478,9 @@ class Light:
                 change_time = False
                 if automation.fixed:
                     time_to_add = timedelta(minutes=0)
-                elif automation.time.startswith('sunrise'):
+                elif yaml_time.startswith('sunrise'):
                     change_time = calculate_from_sunrise
-                elif automation.time.startswith('sunset'):
+                elif yaml_time.startswith('sunset'):
                     if calculate_from_sunrise:
                         calculate_from_sunrise = False
                         time_to_add = timedelta(minutes=0)
@@ -1099,8 +1103,10 @@ class Light:
             return 0
 
         if automations[target_num].light_properties.brightness is None:
-            self._warn_once(f"dimrate_{automations[target_num].time}",
-                f"dimrate for {self.lights[0]} at {automations[target_num].time} needs a brightness in light_data. Dimming is skipped."
+            # A sun relative time is named as written in the YAML (its clock time is new every day)
+            time_text = self._sun_texts.get(automations[target_num].time, automations[target_num].time)
+            self._warn_once(f"dimrate_{time_text}",
+                f"dimrate for {self.lights[0]} at {time_text} needs a brightness in light_data. Dimming is skipped."
             )
             return 0
 
