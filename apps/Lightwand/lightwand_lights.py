@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import timedelta, datetime
 import json
 import bisect
@@ -10,6 +11,7 @@ from typing import List, Tuple, Optional, Set
 
 from translations_lightmodes import translations
 from lightwand_config import LightMode, Automation, LightProperties, LightConfig
+from lightwand_target import Conditions, DimPlan, Target
 from lightwand_utils import cancel_timer_handler
 
 from ast_evaluator import safe_eval_logged
@@ -611,7 +613,7 @@ class Light:
         """ True when the state in effect now for *lightmode* is 'manual'. Lightwand then leaves the light
         as it is: no command, whatever lux and conditions say, also not at motion start or motion end.
         *motion*: the state that applies while motion steers the light. Resolves the lists the same way
-        as _setLightMode / _setMotion do. """
+        as _resolve_mode_target / _resolve_motion_target do. """
 
         if lightmode == 'none':
             lightmode = self.lightmode
@@ -648,268 +650,284 @@ class Light:
             return self._motion_state_now(None) == 'manual'
         return self._state_now(self.automations) == 'manual'
 
-    def _leave_as_is(self, lightmode: str) -> None:
+    def _leave_target(self, lightmode: str, decided: dict) -> Target:
         """ State 'manual': no command to the light. A running dim stops and Adaptive Lighting lets go,
-        as for 'manual' in setLightAutomation. """
+        as for 'manual' in an automation. """
 
-        self.lightmode = lightmode
-        self._stop_dim_by_one()
-        self.adjust_active = False
-        if self.has_adaptive_state:
-            self.setAdaptiveLightingOff()
-        self.automation_set = True
+        return Target(
+            action = 'leave',
+            lightmode = lightmode,
+            stop_dim = True,
+            adaptive_off = self.has_adaptive_state,
+            adjust_active = False,
+            automation_set = True,
+            **decided
+        )
 
     def setLightMode(self, lightmode: str = 'none', force_change: bool = False) -> None:
         """ Main routine that decides what to do with the light(s) depending on the
         currently selected *mode* and on the conditions that are enabled """
 
-        self._setLightMode(lightmode = lightmode, force_change = force_change)
+        lightmode, force_change = self._begin_request(lightmode, force_change)
+        self._apply(self._decide_target(lightmode, force_change))
         self._schedule_active_list()
 
-    def _setLightMode(self, lightmode: str = 'none', force_change: bool = False) -> None:
+    def _decide_target(self, lightmode: str, force_change: bool, motion: bool = False) -> Target:
+        """ The decision of the light for one request: what to do in *lightmode*, with *motion* while motion
+        steers the light. Changes nothing and does not raise (see Target.error): _apply carries it out. """
+
+        if motion:
+            return self._resolve_motion_target(lightmode, force_change)
+        return self._resolve_mode_target(lightmode, force_change)
+
+    def _begin_request(self, lightmode: str, force_change: bool, motion: bool = False) -> Tuple[str, bool]:
+        """ First step of setLightMode / setMotion (*motion*): what is done before anything is decided.
+        Returns the light mode to decide for and if the change is forced.
+        A reset or a new light mode ends a manual override. Without motion a new light mode also stops
+        a running dim and turns the Adaptive Lighting sleep switch off when the mode is not a night mode. """
 
         if lightmode == 'none': # Same lightmode
-            lightmode = self.lightmode
-        elif lightmode == translations.reset: # Reset to automagical
-            lightmode = translations.automagical
+            return self.lightmode, force_change
+        if lightmode == translations.reset: # Reset to automagical
+            self.manual_override = False
+            return translations.automagical, True
+        if lightmode != self.lightmode: # New lightmode
             force_change = True
             self.manual_override = False
-        elif lightmode != self.lightmode: # New lightmode
-            force_change = True
-            self.manual_override = False
-            cancel_timer_handler(ADapi = self.ADapi, handler = self.dimHandler)
-            self.dimHandler = None
+            if not motion:
+                self._stop_dim_by_one()
+                if self.adaptive_sleep_mode is not None and not lightmode.startswith(translations.night):
+                    self.ADapi.turn_off(self.adaptive_sleep_mode, namespace = self.HASS_namespace)
+        return lightmode, force_change
 
-            if self.adaptive_sleep_mode is not None and not lightmode.startswith(translations.night):
-                self.ADapi.turn_off(self.adaptive_sleep_mode, namespace = self.HASS_namespace)
+    def _eval_conditions(self) -> Conditions:
+        """ Evaluates 'conditions', 'keep_on_conditions' and the lux constraints, in that order.
+        Nothing is stored. """
 
-        if lightmode == self.lightmode and self.manual_override or lightmode == translations.custom: 
-            # Light manually adjusted or Custom mode -> 
-            # Turns off all automation and keeps the light as it currently is.
-            if self.has_adaptive_state:
-                self.setAdaptiveLightingOff()
+        return Conditions(
+            on = self.checkConditions(conditions = self.conditions) if self.conditions is not None else True,
+            keep_on = self.checkConditions(conditions = self.keep_on_conditions, keep_on = True) if self.keep_on_conditions is not None else False,
+            lux = self.checkLuxConstraints(),
+        )
 
-            self.adjust_active = False
-            self.lightmode = lightmode
-            return
+    def _resolve_mode_target(self, lightmode: str, force_change: bool) -> Target:
+        """ What to do with the light in *lightmode* when no motion steers it. Changes nothing: _apply does.
+        A failure does not raise here, it is returned in Target.error together with what was decided
+        before it. """
 
-        new_OnCondition = self.checkConditions(conditions = self.conditions) if self.conditions is not None else True
-        new_keep_on_Condition = self.checkConditions(conditions = self.keep_on_conditions, keep_on = True) if self.keep_on_conditions is not None else False
-        new_LuxCondition = self.checkLuxConstraints()
+        decided: dict = {}
+        try:
+            if lightmode == self.lightmode and self.manual_override or lightmode == translations.custom:
+                # Light manually adjusted or Custom mode ->
+                # Turns off all automation and keeps the light as it currently is.
+                return Target(action = 'leave', lightmode = lightmode, adaptive_off = self.has_adaptive_state, adjust_active = False)
 
-        if (
-            self.current_OnCondition == new_OnCondition
-            and self.current_keep_on_Condition == new_keep_on_Condition
-            and self.current_LuxCondition == new_LuxCondition
-            and not force_change
-        ):
-            if self.motionlight:
-                if not self.wereMotion:
+            new = self._eval_conditions()
+
+            if (
+                self.current_OnCondition == new.on
+                and self.current_keep_on_Condition == new.keep_on
+                and self.current_LuxCondition == new.lux
+                and not force_change
+            ):
+                if self.motionlight:
+                    if not self.wereMotion:
+                        if self.automation_set:
+                            return Target()
+                    elif not self.motion:
+                        decided['were_motion'] = False
+                        force_change = True
+                else:
                     if self.automation_set:
-                        return
-                elif not self.motion:
-                    self.wereMotion = False
-                    force_change = True
-            else:
-                if self.automation_set:
-                    return
-        elif self.motionlight and not self.motion:
-            self.wereMotion = False
-            force_change = True
+                        return Target()
+            elif self.motionlight and not self.motion:
+                decided['were_motion'] = False
+                force_change = True
 
-        self.current_OnCondition = new_OnCondition
-        self.current_keep_on_Condition = new_keep_on_Condition
-        self.current_LuxCondition = new_LuxCondition
+            decided['conditions'] = new
 
-        if lightmode == translations.morning:
-            # Morning mode is only valid when both the on condition and the
-            # lux condition are true.
-            if not self.current_OnCondition or not self.current_LuxCondition:
-                lightmode = translations.automagical
+            if lightmode == translations.morning:
+                # Morning mode is only valid when both the on condition and the
+                # lux condition are true.
+                if not new.on or not new.lux:
+                    lightmode = translations.automagical
 
-        if self.is_manual(lightmode = lightmode):
-            # State manual: the light stays as it is, also when lux or conditions fail
-            self._leave_as_is(lightmode if lightmode in self.light_modes_by_name else translations.automagical)
-            return
+            if self.is_manual(lightmode = lightmode):
+                # State manual: the light stays as it is, also when lux or conditions fail
+                return self._leave_target(lightmode if lightmode in self.light_modes_by_name else translations.automagical, decided)
 
-        if lightmode != translations.automagical:
-            mode = self.light_modes_by_name.get(lightmode)
-            if mode is not None:
-                self.lightmode = lightmode
-                if mode.automations:
-                    light_properties, mode_brightness_compare = self.getLightAutomationData(
-                        automations=mode.automations
+            if lightmode != translations.automagical:
+                mode = self.light_modes_by_name.get(lightmode)
+                if mode is not None:
+                    decided['lightmode'] = lightmode
+                    if mode.automations:
+                        light_properties, mode_brightness_compare = self.getLightAutomationData(
+                            automations=mode.automations
+                        )
+                    elif mode.light_properties:
+                        light_properties: LightProperties = mode.light_properties
+                    else:
+                        # e.g. 'automations: []' in the mode
+                        light_properties = LightProperties()
+
+                    if 'lux_controlled' in light_properties.state and not new.lux:
+                        return Target(action = 'off', **decided)
+
+                    # Modes with offset use the brightness of the normal automations
+                    automations = self.automations if light_properties.offset != 0 else mode.automations
+                    return replace(
+                        self._resolve_automation_target(automations=automations, light_properties=light_properties, force_change = force_change),
+                        **decided
                     )
-                elif mode.light_properties:
-                    light_properties: LightProperties = mode.light_properties
-                else:
-                    # e.g. 'automations: []' in the mode
-                    light_properties = LightProperties()
 
-                if 'lux_controlled' in light_properties.state and not self.current_LuxCondition:
-                    self.turn_off_lights()
-                    return
-                
-                if light_properties.offset != 0:
-                    self.setLightAutomation(automations=self.automations, light_properties=light_properties, force_change = force_change)
-                else:
-                    self.setLightAutomation(automations=mode.automations, light_properties=light_properties, force_change = force_change)
-                return
+            if lightmode in (translations.away, translations.off):
+                return Target(action = 'off', lightmode = lightmode, **decided)
 
-        if lightmode in (translations.away, translations.off):
-            self.lightmode = lightmode
-            self.turn_off_lights()
-            return
+            if lightmode.startswith(translations.night):
+                return Target(action = 'sleep_on' if self.adaptive_sleep_mode is not None else 'off', lightmode = lightmode, **decided)
 
-        if lightmode.startswith(translations.night):
-            self.lightmode = lightmode
-            if self.adaptive_sleep_mode is not None:
-                self.ADapi.turn_on(self.adaptive_sleep_mode, namespace = self.HASS_namespace)
-            else:
-                self.turn_off_lights()
-            return
+            if lightmode in (translations.fire, translations.wash):
+                return Target(action = 'max', lightmode = lightmode, **decided)
 
-        if lightmode in (translations.fire, translations.wash):
-            self.lightmode = lightmode
-            self.turn_on_lights_at_max()
-            return
+            decided['lightmode'] = translations.automagical
+            if (
+                (new.on and new.lux)
+                or new.keep_on
+            ):
+                return replace(self._resolve_automation_target(automations=self.automations, force_change = force_change), **decided)
+            return Target(action = 'off', **decided)
 
-        self.lightmode = translations.automagical
-        if (
-            (self.current_OnCondition and self.current_LuxCondition)
-            or self.current_keep_on_Condition
-        ):
-            self.setLightAutomation(automations=self.automations, force_change = force_change)
-        else:
-            self.turn_off_lights()
+        except Exception as error:
+            return Target(error = error, **decided)
 
     def setMotion(self, lightmode: str = 'none', force_change: bool = False) -> None:
         """ Sets motion lights when motion is detected. """
 
-        self._setMotion(lightmode = lightmode, force_change = force_change)
+        lightmode, force_change = self._begin_request(lightmode, force_change, motion = True)
+        if not (lightmode == self.lightmode and self.manual_override): # Not when the light is manually adjusted
+            self.motion = True
+            self._apply(self._decide_target(lightmode, force_change, motion = True))
         self._schedule_active_list()
 
-    def _setMotion(self, lightmode: str = 'none', force_change: bool = False) -> None:
+    def _follow_mode_target(self, lightmode: str, decided: dict) -> Target:
+        """ Motion does not take the light over: it follows its mode. A mode that is new to the light
+        goes through setLightMode, so it is evaluated and gets its timers. """
 
-        if lightmode == 'none': # Same lightmode
-            lightmode = self.lightmode
-        elif lightmode == translations.reset: # Reset to automagical
-            lightmode = translations.automagical
-            force_change = True
-            self.manual_override = False
-        elif lightmode != self.lightmode: # New lightmode
-            force_change = True
-            self.manual_override = False
+        if self.lightmode != lightmode:
+            return Target(action = 'reenter_mode', reenter_lightmode = lightmode, **decided)
+        return Target(**decided)
 
-        if lightmode == self.lightmode and self.manual_override: # Light manually adjusted
-            return
+    def _resolve_motion_target(self, lightmode: str, force_change: bool) -> Target:
+        """ What to do with the light in *lightmode* while there is motion. Changes nothing: _apply does.
+        A failure does not raise here, it is returned in Target.error together with what was decided
+        before it. """
 
-        self.motion = True
-        if self.is_manual(lightmode = lightmode, motion = True):
-            # State manual: motion does not change the light, also when lux or conditions fail
-            if lightmode != self.lightmode and self.is_manual(lightmode = lightmode):
-                self.setLightMode(lightmode = lightmode)
-            else:
-                self._leave_as_is(lightmode)
-            return
+        decided: dict = {}
+        try:
+            if self.is_manual(lightmode = lightmode, motion = True):
+                # State manual: motion does not change the light, also when lux or conditions fail
+                if lightmode != self.lightmode and self.is_manual(lightmode = lightmode):
+                    return Target(action = 'reenter_mode', reenter_lightmode = lightmode)
+                return self._leave_target(lightmode, decided)
 
-        self.current_OnCondition = self.checkConditions(conditions = self.conditions) if self.conditions is not None else True
-        new_LuxCondition = self.checkLuxConstraints()
+            # Motion does not look at keep_on_conditions and does not store the lux result
+            new_OnCondition = self.checkConditions(conditions = self.conditions) if self.conditions is not None else True
+            decided['conditions'] = Conditions(on = new_OnCondition, keep_on = None, lux = None)
+            new_LuxCondition = self.checkLuxConstraints()
 
-        if self.current_LuxCondition is not True and new_LuxCondition is True:
-            force_change = True
+            if self.current_LuxCondition is not True and new_LuxCondition is True:
+                force_change = True
 
-        if self.current_OnCondition is not True or new_LuxCondition is not True:
-            if self.dim_while_motion or force_change:
-                self.lightmode = lightmode
-                self.turn_off_lights()
-            return
+            if new_OnCondition is not True or new_LuxCondition is not True:
+                if self.dim_while_motion or force_change:
+                    return Target(action = 'off', lightmode = lightmode, **decided)
+                return Target(**decided)
 
-        light_properties: Optional[LightProperties] = None
-        motion_brightness_compare:int = 0
+            light_properties: Optional[LightProperties] = None
+            motion_brightness_compare:int = 0
 
-        if not self.wereMotion or self.dim_while_motion or force_change:
-            light_properties, motion_brightness_compare = self._compute_motion_brightness()
-            force_change = True
+            if not self.wereMotion or self.dim_while_motion or force_change:
+                light_properties, motion_brightness_compare = self._compute_motion_brightness()
+                force_change = True
 
-        elif self.automation_set: # No change since last motion
-            return
+            elif self.automation_set: # No change since last motion
+                return Target(**decided)
 
-        else:                     # Last execution never reached the lights
-            light_properties, motion_brightness_compare = self._compute_motion_brightness()
-            force_change = True
+            else:                     # Last execution never reached the lights
+                light_properties, motion_brightness_compare = self._compute_motion_brightness()
+                force_change = True
 
-        if lightmode != translations.automagical:
-            mode = self.light_modes_by_name.get(lightmode)
-            if mode is not None:
-                if mode.motionlights:
-                    if isinstance(mode.motionlights, List):
+            if lightmode != translations.automagical:
+                mode = self.light_modes_by_name.get(lightmode)
+                if mode is not None:
+                    if mode.motionlights:
+                        target = Target()
+                        if isinstance(mode.motionlights, List):
+                            light_properties_for_mode, mode_brightness_compare = self.getLightAutomationData(
+                                automations=mode.motionlights
+                            )
+                            target = self._resolve_automation_target(automations=mode.motionlights, light_properties=light_properties_for_mode, force_change = force_change)
+                        elif isinstance(mode.motionlights, LightProperties):
+                            target = self._resolve_automation_target(light_properties=mode.motionlights, force_change = force_change)
+
+                        if target.error is not None:
+                            # As it always was on this path: light mode and wereMotion are not stored
+                            # when the motionlights of the mode could not be resolved
+                            return replace(target, **decided)
+                        return replace(target, lightmode = lightmode, were_motion = True, **decided)
+
+                    if mode.automations:
                         light_properties_for_mode, mode_brightness_compare = self.getLightAutomationData(
-                            automations=mode.motionlights
+                            automations=mode.automations
                         )
-                        self.setLightAutomation(automations=mode.motionlights, light_properties=light_properties_for_mode, force_change = force_change)
-                    elif isinstance(mode.motionlights, LightProperties):
-                        self.setLightAutomation(light_properties=mode.motionlights, force_change = force_change)
+                    else:
+                        light_properties_for_mode = mode.light_properties
+                        mode_brightness_compare = light_properties_for_mode.resolve_brightness_to_255()
 
-                    self.lightmode = lightmode
-                    self.wereMotion = True
-                    return
+                    if mode_brightness_compare == 0 and light_properties_for_mode.offset > 0:
+                        automation_light_properties, automation_brightness_compare = self.getLightAutomationData(
+                            automations=self.automations
+                        )
+                        mode_brightness_compare = automation_brightness_compare + light_properties_for_mode.offset
 
-                if mode.automations:
-                    light_properties_for_mode, mode_brightness_compare = self.getLightAutomationData(
-                        automations=mode.automations
-                    )
-                else:
-                    light_properties_for_mode = mode.light_properties
-                    mode_brightness_compare = light_properties_for_mode.resolve_brightness_to_255()
-                
-                if mode_brightness_compare == 0 and light_properties_for_mode.offset > 0:
-                    automation_light_properties, automation_brightness_compare = self.getLightAutomationData(
-                        automations=self.automations
-                    )
-                    mode_brightness_compare = automation_brightness_compare + light_properties_for_mode.offset
+                    if mode.noMotion:
+                        decided['motion'] = False
+                        return self._follow_mode_target(lightmode, decided)
 
-                if mode.noMotion:
-                    self.motion = False
-                    if self.lightmode != lightmode:
-                        self.setLightMode(lightmode=lightmode)
-                    return
+                    if light_properties_for_mode.state == 'adaptive' and self.brightness != 0 and self.lightmode == lightmode:
+                        mode_brightness_compare = self.brightness
 
-                if light_properties_for_mode.state == 'adaptive' and self.brightness != 0 and self.lightmode == lightmode:
-                    mode_brightness_compare = self.brightness
+                    else:
+                        light_properties = light_properties_for_mode
 
-                else:
-                    light_properties = light_properties_for_mode
+                    if light_properties.state in ('manual', 'pass'):
+                        return self._follow_mode_target(lightmode, decided)
 
-                if light_properties.state in ('manual', 'pass'):
-                    if self.lightmode != lightmode:
-                        self.setLightMode(lightmode=lightmode)
-                    return
+                    if motion_brightness_compare < mode_brightness_compare:
+                        return self._follow_mode_target(lightmode, decided)
 
-                if motion_brightness_compare < mode_brightness_compare:
-                    if self.lightmode != lightmode:
-                        self.setLightMode(lightmode=lightmode)
-                    return
+                if lightmode in (translations.fire, translations.wash):
+                    return Target(action = 'max', lightmode = lightmode, **decided)
 
-            if lightmode in (translations.fire, translations.wash):
-                self.lightmode = lightmode
-                self.turn_on_lights_at_max()
-                return
+            decided['lightmode'] = lightmode
+            decided['were_motion'] = True
 
-        self.lightmode = lightmode
-        self.wereMotion = True
+            if light_properties is None:
+                return Target(**decided)
 
-        if light_properties is None:
-            return
+            if light_properties.state in ('turn_on', 'adjust', 'none', 'adaptive'):
+                automations = self.motionlight if isinstance(self.motionlight, List) else None
+                return replace(
+                    self._resolve_automation_target(automations=automations, light_properties=light_properties, force_change = force_change),
+                    **decided
+                )
 
-        if light_properties.state in ('turn_on', 'adjust', 'none', 'adaptive'):
-            if isinstance(self.motionlight, List):
-                self.setLightAutomation(automations=self.motionlight, light_properties=light_properties, force_change = force_change)
-            else:
-                self.setLightAutomation(light_properties=light_properties, force_change = force_change)
+            if light_properties.state == 'turn_off':
+                return Target(action = 'off', **decided)
+            return Target(**decided)
 
-        elif light_properties.state == 'turn_off':
-            self.turn_off_lights()
+        except Exception as error:
+            return Target(error = error, **decided)
 
     def _compute_motion_brightness(self) -> Tuple[LightProperties, int]:
         """Return (light_properties, motion_brightness_compare)"""
@@ -934,62 +952,59 @@ class Light:
     def setLightAutomation(self, automations: List[Automation] = None, light_properties: LightProperties = None, force_change = False) -> None:
         """ Finds the appropriate light_properties and adjusts lights """
 
-        current_state = None
-        target_num = None
-        target_light_data = None
-        perform_dim_rate = True
-        call_args = (automations, light_properties)
-        self.adjust_active = False
+        self._apply(self._resolve_automation_target(automations, light_properties, force_change))
 
-        if light_properties is not None:
-            if light_properties.state is not None:
-                current_state = light_properties.state
-            if light_properties.light_data is not None:
-                target_light_data = copy.deepcopy(light_properties.light_data)
+    def _resolve_automation_target(self, automations: List[Automation] = None, light_properties: LightProperties = None, force_change = False) -> Target:
+        """ What to do for the entry of *automations* that is active now, with *light_properties* instead of
+        the entry's own when given. Changes nothing: _apply does. A failure does not raise here, it is
+        returned in Target.error together with what was decided before it. """
 
-        if automations is None:
-            perform_dim_rate = False
-            automations = self.automations
+        decided: dict = {'adjust_active': False}
         try:
-            target_num = self.find_time(automations = automations)
-        except (TypeError, ValueError) as e:
-            self.ADapi.log(f"Not able to find the active automation for {self.lights[0]}: {e}", level = 'WARNING')
-            return
-        else:
-            if current_state is None:
-                current_state = automations[target_num].state
-            if hasattr(automations[target_num], 'light_properties'):
-                if light_properties is None:
-                    light_properties = automations[target_num].light_properties
-                if target_light_data is None and light_properties.light_data is not None:
+            current_state = None
+            target_num = None
+            target_light_data = None
+            perform_dim_rate = True
+            call_args = (automations, light_properties)
+
+            if light_properties is not None:
+                if light_properties.state is not None:
+                    current_state = light_properties.state
+                if light_properties.light_data is not None:
                     target_light_data = copy.deepcopy(light_properties.light_data)
-                elif target_light_data is None and light_properties.light_data is None:
-                    target_light_data = copy.deepcopy(automations[target_num].light_properties.light_data)
 
-        if (current_state == 'pass' and self.is_on) or current_state == 'manual':
-            if self.has_adaptive_state:
-                self.setAdaptiveLightingOff()
-            self.automation_set = True
-            return
-        if current_state == 'turn_off':
-            if self.has_adaptive_state:
-                self.setAdaptiveLightingOff()
-            self.turn_off_lights()
-            return
+            if automations is None:
+                perform_dim_rate = False
+                automations = self.automations
+            try:
+                target_num = self.find_time(automations = automations)
+            except (TypeError, ValueError) as e:
+                return Target(warning = f"Not able to find the active automation for {self.lights[0]}: {e}", **decided)
+            else:
+                if current_state is None:
+                    current_state = automations[target_num].state
+                if hasattr(automations[target_num], 'light_properties'):
+                    if light_properties is None:
+                        light_properties = automations[target_num].light_properties
+                    if target_light_data is None and light_properties.light_data is not None:
+                        target_light_data = copy.deepcopy(light_properties.light_data)
+                    elif target_light_data is None and light_properties.light_data is None:
+                        target_light_data = copy.deepcopy(automations[target_num].light_properties.light_data)
 
-        if (
-            (current_state == 'adjust' and self.is_on)
-            or current_state != 'adjust'
-        ):
+            if (current_state == 'pass' and self.is_on) or current_state == 'manual':
+                return Target(action = 'leave', adaptive_off = self.has_adaptive_state, automation_set = True, **decided)
+            if current_state == 'turn_off':
+                return Target(action = 'off', adaptive_off = self.has_adaptive_state, **decided)
+
+            if current_state == 'adjust' and not self.is_on:
+                # A light that is off waits until it is turned on by hand
+                return Target(action = 'adjust_wait', automation_set = True, adjust_active = True, adjust_args = call_args)
 
             if 'adaptive' in current_state:
-                self.turn_on_lights()
                 if self.adaptive_switch is None:
-                    self._warn_once('adaptive_switch',
+                    return Target(action = 'adaptive', warn_once = ('adaptive_switch',
                         f"Adaptive state for {self.lights[0]} but no 'adaptive_switch' is defined. Light is only turned on."
-                    )
-                    return
-                self.setAdaptiveLightingOn()
+                    ), **decided)
 
                 base_kwargs = {
                     'entity_id': self.adaptive_switch,
@@ -999,32 +1014,25 @@ class Light:
                     base_kwargs['use_defaults'] = 'configuration'
                 else:
                     base_kwargs.update(light_properties.brightness_kwargs())
+                return Target(action = 'adaptive', adaptive_settings = base_kwargs, **decided)
 
-                self.ADapi.call_service(
-                    'adaptive_lighting/change_switch_settings',
-                    **base_kwargs
-                )
-                return
-
-            elif self.has_adaptive_state:
-                self.setAdaptiveLightingOff()
+            # From here on the light is turned on. What is decided below is carried out by _apply in this
+            # order, also when a later line fails (the command itself is then not sent).
+            decided['action'] = 'on'
+            decided['adaptive_off'] = self.has_adaptive_state
 
             if current_state == 'adjust':
-                self.adjust_args = call_args
+                decided['adjust_args'] = call_args
 
             if target_light_data is not None:
                 target_brightness = target_light_data.get('brightness', target_light_data.get('value'))
 
+                # Static data (motion/mode light_data) stops a running dim of another list too
+                decided['stop_dim'] = True
                 if perform_dim_rate:
-                    dim_brightness = self.findBrightnessWhenDimRate(automations=automations,
-                                                                    target_num=target_num,
-                                                                    force_change = force_change,
-                                                                    start_dimming = True)
+                    dim_brightness, decided['dim'], decided['warn_once'] = self._dim_step(automations, target_num, force_change)
                     if dim_brightness != 0:
                         target_brightness = dim_brightness
-                else:
-                    # Static data (motion/mode light_data) stops a running dim of another list
-                    self._stop_dim_by_one()
 
                 if target_brightness is not None:
                     target_brightness = max(
@@ -1038,24 +1046,91 @@ class Light:
                         target_light_data['value'] = min(99, target_brightness)
 
                 # Without brightness the data is sent unchanged and the light keeps its brightness
-                self.turn_on_lights(light_data = target_light_data)
-                self.adjust_active = current_state == 'adjust'
-                return
+                decided['light_data'] = target_light_data
 
-            else:
-                self.turn_on_lights()
-                self.adjust_active = current_state == 'adjust'
-                return
+            decided['adjust_active'] = current_state == 'adjust'
+            return Target(**decided)
 
-        elif (
-            current_state != 'adjust'
-            and not self.current_keep_on_Condition
-        ):
+        except Exception as error:
+            return Target(error = error, **decided)
+
+    def _apply(self, target: Target) -> None:
+        """ Carries out a Target. The only place where a decision sends commands, starts a dim and
+        stores what was decided. The order of the steps is the order they have always had.
+        A Target with an error is carried out as far as it was decided, then the error is raised. """
+
+        if target.motion is not None:
+            self.motion = target.motion
+        if target.were_motion is not None:
+            self.wereMotion = target.were_motion
+        if target.conditions is not None:
+            self.current_OnCondition = target.conditions.on
+            if target.conditions.keep_on is not None:
+                self.current_keep_on_Condition = target.conditions.keep_on
+            if target.conditions.lux is not None:
+                self.current_LuxCondition = target.conditions.lux
+        if target.lightmode is not None:
+            self.lightmode = target.lightmode
+        if target.adjust_active is not None:
+            self.adjust_active = False      # True is stored below, when the command is out
+
+        action = target.action
+        if action == 'leave':
+            if target.stop_dim:
+                self._stop_dim_by_one()
+            if target.adaptive_off:
+                self.setAdaptiveLightingOff()
+
+        elif action == 'off':
+            if target.adaptive_off:
+                self.setAdaptiveLightingOff()
             self.turn_off_lights()
-        elif current_state == 'adjust' and not self.is_on:
-            self.automation_set = True
+
+        elif action == 'on':
+            if target.adaptive_off:
+                self.setAdaptiveLightingOff()
+            if target.adjust_args is not None:
+                self.adjust_args = target.adjust_args
+            if target.stop_dim:
+                self._stop_dim_by_one()
+            if target.warn_once is not None:
+                self._warn_once(*target.warn_once)
+            if target.dim is not None:
+                self._start_dim(target.dim)
+            if target.error is None:
+                self.turn_on_lights(light_data = target.light_data)
+
+        elif action == 'adaptive':
+            self.turn_on_lights()
+            if target.warn_once is not None:
+                self._warn_once(*target.warn_once)
+            if target.adaptive_settings is not None:
+                self.setAdaptiveLightingOn()
+                self.ADapi.call_service(
+                    'adaptive_lighting/change_switch_settings',
+                    **target.adaptive_settings
+                )
+
+        elif action == 'max':
+            self.turn_on_lights_at_max()
+
+        elif action == 'sleep_on':
+            self.ADapi.turn_on(self.adaptive_sleep_mode, namespace = self.HASS_namespace)
+
+        elif action == 'adjust_wait':
+            self.adjust_args = target.adjust_args
+
+        elif action == 'reenter_mode':
+            self.setLightMode(lightmode = target.reenter_lightmode)
+
+        if target.error is not None:
+            raise target.error
+        if target.warning is not None:
+            self.ADapi.log(target.warning, level = 'WARNING')
+        if target.automation_set is not None:
+            self.automation_set = target.automation_set
+        if target.adjust_active:
             self.adjust_active = True
-            self.adjust_args = call_args
 
     def getLightAutomationData(self, automations: List[Automation]) -> Tuple[LightProperties, int]:
         """ Resolve the Automation that is active at the current moment and
@@ -1099,16 +1174,26 @@ class Light:
         if start_dimming:
             self._stop_dim_by_one()
 
+        brightness, plan, warning = self._dim_step(automations, target_num, force_change)
+        if warning is not None:
+            self._warn_once(*warning)
+        if start_dimming and plan is not None:
+            self._start_dim(plan)
+        return brightness
+
+    def _dim_step(self, automations: List[Automation], target_num: int, force_change = False) -> Tuple[int, Optional[DimPlan], Optional[Tuple[str, str]]]:
+        """ For an entry with 'dimrate': (brightness now, the dim to run from now, a WARNING to log once).
+        Brightness 0: the entry is not dimming now. Changes nothing. """
+
         if automations[target_num].dimrate is None:
-            return 0
+            return 0, None, None
 
         if automations[target_num].light_properties.brightness is None:
             # A sun relative time is named as written in the YAML (its clock time is new every day)
             time_text = self._sun_texts.get(automations[target_num].time, automations[target_num].time)
-            self._warn_once(f"dimrate_{time_text}",
+            return 0, None, (f"dimrate_{time_text}",
                 f"dimrate for {self.lights[0]} at {time_text} needs a brightness in light_data. Dimming is skipped."
             )
-            return 0
 
         stoptime = automations[target_num + 1].time if target_num + 1 < len(automations) else '23:59:59'
         if self.ADapi.now_is_between(
@@ -1131,11 +1216,11 @@ class Light:
                 # Brightness of the previous light data.
                 prev = automations[target_num - 1] if target_num > 0 else None
                 if prev is None or prev.light_properties.light_data is None or current.light_properties.light_data is None:
-                    return 0
+                    return 0, None, None
 
                 original = prev.light_properties.brightness
                 if original is None:
-                    return 0
+                    return 0, None, None
 
                 decrease_brightness = original > target
                 step = math.floor(minutes_elapsed / current.dimrate)
@@ -1146,33 +1231,25 @@ class Light:
 
             if decrease_brightness:
                 if set_brightness < target:
-                    return target
-
-                if start_dimming:
-                    runtime = now_notAware + timedelta(minutes=int(current.dimrate))
-                    self.dimHandler = self.ADapi.run_every(
-                        self._decrease_brightness_by_one,
-                        runtime,
-                        current.dimrate * 60,
-                        targetBrightness=target,
-                    )
-                return set_brightness
-
+                    return target, None, None
             else:
                 if set_brightness > target:
-                    return target
+                    return target, None, None
 
-                if start_dimming:
-                    runtime = now_notAware + timedelta(minutes=int(current.dimrate))
-                    self.dimHandler = self.ADapi.run_every(
-                        self._increase_brightness_by_one,
-                        runtime,
-                        current.dimrate * 60,
-                        targetBrightness=target,
-                    )
-                return set_brightness
+            return set_brightness, DimPlan(decrease = decrease_brightness, target = target, dimrate = current.dimrate, now = now_notAware), None
 
-        return 0
+        return 0, None, None
+
+    def _start_dim(self, plan: DimPlan) -> None:
+        """ Starts the timer that changes the brightness by one every 'dimrate' minutes. """
+
+        runtime = plan.now + timedelta(minutes=int(plan.dimrate))
+        self.dimHandler = self.ADapi.run_every(
+            self._decrease_brightness_by_one if plan.decrease else self._increase_brightness_by_one,
+            runtime,
+            plan.dimrate * 60,
+            targetBrightness=plan.target,
+        )
 
     def _decrease_brightness_by_one(self, **kwargs) -> None:
 
