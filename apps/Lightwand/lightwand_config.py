@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Mapping, Optional, Union
 from pydantic import BaseModel
 
-State = Literal['turn_off', 'turn_on', 'adjust', 'lux_controlled', 'manual', 'pass', 'none', 'adaptive']
+State = Literal['turn_off', 'turn_on', 'adjust', 'lux_controlled', 'manual', 'pass', 'none', 'adaptive', 'set_once', 'remember']
 
 def filter_none(d: dict) -> dict:
     return {k: v for k, v in d.items() if v is not None}

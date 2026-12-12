@@ -307,6 +307,9 @@ New optional keys: `settle_time` (per light), `night_lock_start` and `night_lock
 #### Upgrading to Lightwand 2.4.1
 - Sunrise and sunset times are now calculated once per day from that day's sun times, so an entry like `sunset + 00:30:00` changes the light exactly at its time.  
 
+#### Upgrading to Lightwand 2.5.0
+- New states `set_once` and `remember` for timed entries in `automations` and `motionlights` (see Setting `state`). Nothing changes for existing configurations.  
+
 ## 📈 Configuring Light Behavior
 
 ### 🔁 Setting `light_data`
@@ -340,6 +343,28 @@ Lightwand can be used together with the [Adaptive Lighting custom component for 
 - **`pass`**: Lightwand will apply the `light_data` as a "turn on" command, but **will not send a new command** if the light is already on. Lights running a program (e.g., "sunrise" effect in Philips Hue) will **restart the program** every time a new command is sent.
 - **`manual`**: Lightwand will **not interact** with the light in this mode. This includes motion start and motion end, and a failing `lux_constraint` or `conditions` does not turn the light off. A light with only `motionlights` also stays as it is when there is no motion, while its active motionlights state is `manual`. `manual` always wins over `motionlights`: if the active automation or mode is `manual`, motion does nothing, even if `motionlights` are defined.
 - **`lux_controlled`**: The light will be on if **lux levels are below the defined `lux_constraint`**.
+- **`set_once`**: Sends the `light_data` the first time the entry turns the light on each day. After that the light is only turned on, so it comes back the way someone last set it (effect, colour, brightness). A light that is already on is left as it is. The full `light_data` is sent again the next day, and when another entry or a mode has sent its own `light_data` in between (for example a party mode), so returning to the entry restores its look. Modes that do not turn the light on (`automagical`, `away`, `off` ...) do not count. `dimrate` is not used with this state.
+- **`remember`**: Works like `set_once`, but sends what the light last showed while the entry was active, instead of the `light_data`. Lightwand stores what changed: brightness on its own, a new effect replaces the colour, and a colour or gradient change drops the effect. Until something is stored, the `light_data` is sent. Changes are only stored while the light is on and the entry steers it (not in another mode, not in `night`, `fire` or `wash`). The stored data is kept over days and restarts (see Persistent Storage).
+
+> [!NOTE]
+> `set_once` and `remember` only work in entries with a `time`. Without a time it is a static setting and is treated as `turn_on`. They are not supported for `ToggleLights`.
+
+> [!IMPORTANT]
+> Anything that changes the light while a `remember` entry is active is stored, also another automation (for example a wake up light with a sunrise effect). With `set_once` the light comes back with that change on the next turn on. Set the time of the entry after the latest time such an automation can run.
+
+**Example**:
+```yaml
+      motionlights:
+      - time: '07:55:00'
+        state: remember
+        light_data:
+          brightness: 100
+          effect: colorloop
+      - time: '21:00:00'
+        light_data:
+          brightness: 60
+          effect: fireplace
+```
 
 **Example**:
 ```yaml
@@ -740,7 +765,7 @@ If you've configured all your lights to your liking, the automagical automation 
 ---
 
 ### 🔄 Persistent Storage  
-Each lightwand app will write the current light mode on termination to a json file and read it on initialization. Default location for json files is ```pyton {self.AD.config_dir}/persistent/lightwand/ ```. You can overrule this by defining `json_path`.  
+Each lightwand app will write the current light mode on termination to a json file and read it on initialization. The same file keeps the light data stored by `remember` and when `set_once` / `remember` last sent their full `light_data`. Default location for json files is ```pyton {self.AD.config_dir}/persistent/lightwand/ ```. You can overrule this by defining `json_path`.  
 The file is deliberately only written on termination (restart, reload or stop) and not on every mode change, so a Raspberry Pi with an SD card is not worn out. After a power cut or a killed container the room starts with the mode from the last clean stop. A missing, empty or broken file, or a stored mode that no longer exists, is ignored with a log message and the room starts in `automagical`.
 
 ### 🧱 Namespaces  

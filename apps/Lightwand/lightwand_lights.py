@@ -76,6 +76,81 @@ def _split_light_data(light_data: dict) -> List[dict]:
         steps.append(step)
     return steps
 
+# ---- States 'set_once' and 'remember'
+_ONCE_STATES = ('set_once', 'remember')
+# Keys of a reported light state that 'remember' stores. Colour keys replace each other and the effect.
+_REMEMBER_COLOUR_KEYS = frozenset((
+    'color', 'color_temp', 'gradient', 'gradient_scene',                        # Zigbee2MQTT
+    'xy_color', 'hs_color', 'rgb_color', 'rgbw_color', 'rgbww_color', 'color_temp_kelvin',  # Home Assistant
+))
+# Effect values that mean 'no effect running'
+_NO_EFFECT = (None, '', 'none', 'None', 'off', 'stop_effect', 'finish_effect', 'stop_hue_effect')
+
+def _remember_from_mqtt(payload: dict) -> dict:
+    """ The settable look of a Zigbee2MQTT light from its state payload: brightness, effect, gradient and
+    the colour of its colour mode. Link quality, update info and the like are left out. """
+
+    look: dict = {}
+    for key in ('brightness', 'effect', 'gradient', 'gradient_scene'):
+        if payload.get(key) is not None:
+            look[key] = payload[key]
+    color_mode = payload.get('color_mode')
+    if payload.get('color_temp') is not None and color_mode in (None, 'color_temp'):
+        look['color_temp'] = payload['color_temp']
+    color = payload.get('color')
+    if isinstance(color, dict) and color_mode != 'color_temp':
+        if 'x' in color and 'y' in color:
+            look['color'] = {'x': color['x'], 'y': color['y']}
+        elif 'hue' in color and 'saturation' in color:
+            look['color'] = {'hue': color['hue'], 'saturation': color['saturation']}
+    return look
+
+def _remember_from_hass(attributes: dict) -> dict:
+    """ The settable look of a Home Assistant light from its attributes, as light.turn_on keys:
+    brightness, effect and the colour of its colour mode. """
+
+    look: dict = {}
+    if attributes.get('brightness') is not None:
+        look['brightness'] = attributes['brightness']
+    if attributes.get('effect') is not None:
+        look['effect'] = attributes['effect']
+    color_key = {
+        'color_temp': 'color_temp_kelvin',
+        'xy': 'xy_color',
+        'hs': 'hs_color',
+        'rgb': 'rgb_color',
+        'rgbw': 'rgbw_color',
+        'rgbww': 'rgbww_color',
+    }.get(attributes.get('color_mode'))
+    if color_key is not None and attributes.get(color_key) is not None:
+        value = attributes[color_key]
+        look[color_key] = list(value) if isinstance(value, (list, tuple)) else value
+    return look
+
+def _remember_merge(stored: dict, previous: dict, new: dict) -> Tuple[dict, Set[str]]:
+    """ Applies what changed between two reported looks (*previous* -> *new*) to *stored*.
+    Brightness is stored on its own. A new effect replaces the colour keys; a colour / gradient change with
+    the same effect replaces the colour keys and drops the effect. Returns (new stored data, changed keys). """
+
+    changed: Set[str] = {k for k in set(previous) | set(new) if previous.get(k) != new.get(k)}
+    result = copy.deepcopy(stored)
+    if 'brightness' in changed and 'brightness' in new:
+        result['brightness'] = new['brightness']
+    colour_changed = changed & _REMEMBER_COLOUR_KEYS
+    if 'effect' in changed and new.get('effect') not in _NO_EFFECT:
+        result['effect'] = new['effect']
+        for key in _REMEMBER_COLOUR_KEYS:
+            result.pop(key, None)
+    elif 'effect' in changed or colour_changed:
+        result.pop('effect', None)
+        if colour_changed:
+            for key in _REMEMBER_COLOUR_KEYS:
+                result.pop(key, None)
+            for key in colour_changed:
+                if key in new:
+                    result[key] = copy.deepcopy(new[key])
+    return result, changed
+
 def _is_zwave_topic(topic: str) -> bool:
     """ Z-Wave style MQTT topics. Everything else is treated as Zigbee2MQTT style. """
 
@@ -140,6 +215,15 @@ class Light:
         self._parsed_times: dict = {}               # memo of _parse_time_cached
         self._sun_texts: dict = {}                  # today's clock time of a sun relative time -> its text in the YAML
 
+        # ----- States 'set_once' / 'remember': the full light_data is sent once per day, later turn ons only
+        # turn the light on so it keeps what was changed. 'remember' sends what it stored from the light.
+        self._once_enabled: bool = True             # False for lights that cannot use them (ToggleLights)
+        self._once_states: dict = {}                # key of a 'set_once' / 'remember' entry -> its state
+        self._once_marker: Optional[dict] = None    # last full send: {'key', 'time', 'data'}
+        self._remembered: dict = {}                 # key of a 'remember' entry -> light_data stored from the light
+        self._remember_last_look: Optional[dict] = None  # last look the light reported while on
+        self._tag_once_entries(config)
+
         if self.lights[0].startswith('light.'):
             self.dimmable_light = True
             self.ADapi.listen_state(self.BrightnessUpdated, self.lights[0],
@@ -162,6 +246,13 @@ class Light:
             )
             self.is_on = self.ADapi.get_state(self.lights[0], namespace = self.HASS_namespace) == 'on'
         self.is_turned_on_by_automation = self.is_on
+
+        if self.lights[0].startswith('light.') and 'remember' in self._once_states.values():
+            # Own listener: the brightness listener above keeps its behaviour for every light.
+            self.ADapi.listen_state(self._remember_state_changed, self.lights[0],
+                attribute = 'all',
+                namespace = self.HASS_namespace
+            )
 
         # ----- Lists with a user defined 'turn_off' at midnight get a timer at 00:00:00.
         # Decided before fallback / dummy midnight entries are added.
@@ -275,6 +366,183 @@ class Light:
             except Exception:
                 continue
         return False
+
+    def _tag_once_entries(self, config: LightConfig) -> None:
+        """ Gives every 'set_once' / 'remember' entry a key that stays the same from day to day (the lists are
+        rebuilt from copies every night): list name + time as written in the YAML. A 'set_once' / 'remember'
+        without a time is a static setting and is treated as 'turn_on'. """
+
+        def tag(entries, list_name: str) -> None:
+            if not isinstance(entries, List):
+                return
+            seen: dict = {}
+            for automation in entries:
+                if not isinstance(automation, Automation) or automation.state not in _ONCE_STATES:
+                    continue
+                key = f"{list_name}|{automation.time}"
+                seen[key] = seen.get(key, 0) + 1
+                if seen[key] > 1:
+                    key = f"{key}#{seen[key]}"
+                automation._once_key = key
+                self._once_states[key] = automation.state
+
+        def warn_static(light_properties, where: str) -> None:
+            if isinstance(light_properties, LightProperties) and light_properties.state in _ONCE_STATES:
+                self._warn_once(f"once_static_{where}",
+                    f"State '{light_properties.state}' for {self.lights[0]} in {where} has no time. "
+                    "It is a static setting and is treated as 'turn_on'."
+                )
+
+        tag(self.automations, 'automations')
+        tag(self.motionlight, 'motionlights')
+        warn_static(self.motionlight, 'motionlights')
+        for mode in self.light_modes:
+            for entries in (mode.automations, mode.original_automations):
+                tag(entries, f"{mode.mode}/automations")
+            for entries in (mode.motionlights, mode.original_motionlights):
+                tag(entries, f"{mode.mode}/motionlights")
+            warn_static(mode.light_properties, f"mode {mode.mode}")
+            warn_static(mode.motionlights, f"mode {mode.mode} motionlights")
+
+    def _once_entry_key(self, automations, target_num, current_state) -> Optional[str]:
+        """ Key of the 'set_once' / 'remember' entry that decides now, None when the state does not come
+        from such an entry in *automations*. """
+
+        if not self._once_enabled or current_state not in _ONCE_STATES or automations is None or target_num is None:
+            return None
+        entry = automations[target_num]
+        if entry.state != current_state:
+            return None
+        return getattr(entry, '_once_key', None)
+
+    def _once_full_needed(self, key: str, entry: Automation) -> bool:
+        """ True when the entry has not sent its full light_data since it started today, or when another
+        entry or mode has sent light_data since. """
+
+        marker = self._once_marker
+        if marker is None or marker.get('key') != key:
+            return True
+        try:
+            started = self.ADapi.parse_datetime(entry.time, today = True)
+            return marker['time'] < started
+        except Exception:
+            return True
+
+    def _once_note_command(self, target: Target) -> None:
+        """ Keeps the marker of the last full send of a 'set_once' / 'remember' entry: set by that send,
+        cleared by any other command that changes the light's look. """
+
+        if target.once_key is not None:
+            if target.once_full:
+                self._once_marker = {
+                    'key': target.once_key,
+                    'time': self.ADapi.datetime(),
+                    'data': copy.deepcopy(target.light_data or {}),
+                }
+        elif target.action in ('max', 'adaptive') or (target.action == 'on' and target.light_data):
+            self._once_marker = None
+
+    def _active_remember_key(self) -> Optional[str]:
+        """ Key of the 'remember' entry that steers the light now, None when it is something else. """
+
+        if (
+            self.lightmode in (translations.off, translations.custom, translations.away,
+                               translations.fire, translations.wash)
+            or self.lightmode.startswith(translations.night)
+        ):
+            return None
+        for _, automations in self._active_automation_lists():
+            if not automations:
+                continue
+            try:
+                entry = automations[self.find_time(automations = automations)]
+            except (TypeError, ValueError, IndexError):
+                continue
+            if entry.state == 'remember':
+                key = getattr(entry, '_once_key', None)
+                if key is not None and self.lightmode in self.light_modes_by_name and not key.startswith(f"{self.lightmode}/"):
+                    # A mode of this light steers it (e.g. a party light), not the remember entry
+                    return None
+                return key
+        return None
+
+    def _remember_look(self, look: dict) -> None:
+        """ A look the light reported while on. Stores what changed since the last one when a 'remember'
+        entry steers the light. The first report only sets the starting point. """
+
+        if not self._once_enabled or not look:
+            return
+        previous = self._remember_last_look
+        self._remember_last_look = copy.deepcopy(look)
+        if previous is None:
+            return
+        key = self._active_remember_key()
+        if key is None:
+            return
+        stored = self._remembered.get(key)
+        if stored is None:
+            stored = self._once_yaml_light_data(key)
+        new_stored, changed = _remember_merge(stored, previous, look)
+        if new_stored != stored:
+            self._remembered[key] = new_stored
+            self.ADapi.log(f"Remember {self.lights[0]} {key}: changed {sorted(changed)}, stored {new_stored}") ###
+
+    def _remember_state_changed(self, entity, attribute, old, new, kwargs) -> None:
+        """ Home Assistant lights with a 'remember' entry: every state / attribute change. """
+
+        if not isinstance(new, dict) or new.get('state') != 'on':
+            return
+        self._remember_look(_remember_from_hass(new.get('attributes') or {}))
+
+    def _once_yaml_light_data(self, key: str) -> dict:
+        """ light_data of the entry with *key* as written in the YAML (empty when there is none). """
+
+        lists = [self.automations, self.motionlight]
+        for mode in self.light_modes:
+            lists.extend((mode.automations, mode.motionlights))
+        for entries in lists:
+            if not isinstance(entries, List):
+                continue
+            for automation in entries:
+                if getattr(automation, '_once_key', None) == key:
+                    return copy.deepcopy(automation.light_properties.light_data or {})
+        return {}
+
+    def _once_export(self) -> Optional[dict]:
+        """ What a restart must keep for 'set_once' / 'remember' (written to the room's JSON on terminate). """
+
+        if not self._once_states:
+            return None
+        data: dict = {'remembered': copy.deepcopy(self._remembered)}
+        if self._once_marker is not None:
+            data['last_full'] = {
+                'key': self._once_marker['key'],
+                'time': self._once_marker['time'].isoformat(),
+                'data': copy.deepcopy(self._once_marker['data']),
+            }
+        return data
+
+    def _once_import(self, data) -> None:
+        """ Restores _once_export data. Keys of entries that are no longer in the YAML are dropped. """
+
+        if not isinstance(data, dict) or not self._once_states:
+            return
+        remembered = data.get('remembered')
+        if isinstance(remembered, dict):
+            self._remembered = {
+                key: value for key, value in remembered.items()
+                if self._once_states.get(key) == 'remember' and isinstance(value, dict)
+            }
+        last_full = data.get('last_full')
+        if isinstance(last_full, dict) and last_full.get('key') in self._once_states:
+            try:
+                self._once_marker = {
+                    'key': last_full['key'],
+                    'time': datetime.fromisoformat(last_full['time']),
+                    'data': last_full.get('data') if isinstance(last_full.get('data'), dict) else {},
+                }
+            except (TypeError, ValueError, KeyError):
+                self._once_marker = None
 
     def _active_automation_lists(self) -> list:
         """ Return [(key, automations)] for the list(s) whose times matter in the current state. """
@@ -915,7 +1183,7 @@ class Light:
             if light_properties is None:
                 return Target(**decided)
 
-            if light_properties.state in ('turn_on', 'adjust', 'none', 'adaptive'):
+            if light_properties.state in ('turn_on', 'adjust', 'none', 'adaptive', 'set_once', 'remember'):
                 automations = self.motionlight if isinstance(self.motionlight, List) else None
                 return replace(
                     self._resolve_automation_target(automations=automations, light_properties=light_properties, force_change = force_change),
@@ -1016,6 +1284,15 @@ class Light:
                     base_kwargs.update(light_properties.brightness_kwargs())
                 return Target(action = 'adaptive', adaptive_settings = base_kwargs, **decided)
 
+            # 'set_once' / 'remember' from a timed entry: no dimrate, see _once_target
+            once_key = self._once_entry_key(automations, target_num, current_state) if perform_dim_rate else None
+            if once_key is not None:
+                perform_dim_rate = False
+                if automations[target_num].dimrate is not None:
+                    decided['warn_once'] = (f"once_dimrate_{once_key}",
+                        f"dimrate is not used with state '{current_state}' for {self.lights[0]} ({once_key})."
+                    )
+
             # From here on the light is turned on. What is decided below is carried out by _apply in this
             # order, also when a later line fails (the command itself is then not sent).
             decided['action'] = 'on'
@@ -1049,10 +1326,39 @@ class Light:
                 decided['light_data'] = target_light_data
 
             decided['adjust_active'] = current_state == 'adjust'
+            if once_key is not None:
+                return self._once_target(once_key, automations[target_num], current_state, decided)
             return Target(**decided)
 
         except Exception as error:
             return Target(error = error, **decided)
+
+    def _once_target(self, key: str, entry: Automation, state: str, decided: dict) -> Target:
+        """ 'set_once' / 'remember': the full light_data (for 'remember' what was stored from the light) the
+        first time per day and after another entry or mode has sent light_data; after that only 'on', so the
+        light keeps what was changed. A light that is on is left as it is. Changes nothing. """
+
+        if self._once_full_needed(key, entry):
+            light_data = decided.get('light_data')
+            if state == 'remember' and key in self._remembered:
+                light_data = copy.deepcopy(self._remembered[key])
+            decided['light_data'] = light_data or None
+            return Target(once_key = key, once_full = True, **decided)
+
+        sent = self._once_marker.get('data') or {}
+        if (
+            sent and not self.is_on and self.is_turned_on_by_automation
+            and not self.automation_set and self.current_light_data == sent
+        ):
+            # The full send has not reached the light yet: send it again
+            decided['light_data'] = copy.deepcopy(sent)
+            return Target(once_key = key, **decided)
+
+        if self.is_on:
+            return Target(action = 'leave', stop_dim = True, once_key = key, adjust_active = False)
+        decided['light_data'] = None
+        decided['stop_dim'] = True
+        return Target(once_key = key, **decided)
 
     def _apply(self, target: Target) -> None:
         """ Carries out a Target. The only place where a decision sends commands, starts a dim and
@@ -1123,6 +1429,8 @@ class Light:
         elif action == 'reenter_mode':
             self.setLightMode(lightmode = target.reenter_lightmode)
 
+        if target.error is None:
+            self._once_note_command(target)
         if target.error is not None:
             raise target.error
         if target.warning is not None:
@@ -1668,6 +1976,9 @@ class MQTTLight(Light):
         if not isinstance(lux_data, dict):
             return
 
+        if lux_data.get('state') == 'ON' and 'remember' in self._once_states.values():
+            self._remember_look(_remember_from_mqtt(lux_data))
+
         """ Get your X / Y color from setting RGB light.
             Uncomment the if and log lines below """
         #if 'color' in lux_data:
@@ -1834,6 +2145,15 @@ class ToggleLight(Light):
         self.prewait_toggle:float = config.prewait_toggle
 
         super().__init__(api, config, weather)
+
+        if self._once_states:
+            self.ADapi.log(
+                f"States 'set_once' / 'remember' are not supported for ToggleLights ({self.lights[0]}). "
+                "They are treated as 'turn_on'.",
+                level = 'WARNING'
+            )
+            self._once_states = {}
+        self._once_enabled = False
 
         if self.is_on:
             self.current_toggle = self.toggle_lightbulb 

@@ -3,7 +3,7 @@
     @Pythm / https://github.com/Pythm
 """
 
-__version__ = "2.4.1"
+__version__ = "2.5.0"
 
 from appdaemon.plugins.hass.hassapi import Hass
 from dataclasses import replace
@@ -409,6 +409,11 @@ class Room(Hass):
             mode = translations.automagical
         self.LIGHT_MODE = mode
 
+        remember = lightwand_data.get('remember')
+        if isinstance(remember, dict):
+            for light in self.roomlight:
+                light._once_import(remember.get(light.lights[0]))
+
         # Stored lux is only a fallback until an own lux sensor has reported
         if 'lux' in lightwand_data and not self.weather._own_lux_reporting():
             try:
@@ -424,6 +429,17 @@ class Room(Hass):
             'mode' : getattr(self, 'LIGHT_MODE', translations.automagical),
             'lux' : weather.out_lux if weather is not None else None
         }
+        # States 'set_once' / 'remember': last full send and the light_data stored from the lights
+        remember: dict = {}
+        for light in getattr(self, 'roomlight', []):
+            try:
+                data = light._once_export()
+            except Exception:
+                data = None
+            if data:
+                remember[light.lights[0]] = data
+        if remember:
+            lightwand_data['remember'] = remember
         tmp_storage = f"{self.json_storage}.tmp"
         try:
             os.makedirs(os.path.dirname(self.json_storage) or '.', exist_ok = True)

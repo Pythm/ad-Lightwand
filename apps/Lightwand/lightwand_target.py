@@ -68,6 +68,8 @@ class Target:
     automation_set: Optional[bool] = None       # the light is where the automation wants it
     adjust_active: Optional[bool] = None        # the active state is 'adjust' (stored once the command is out)
     adjust_args: Optional[tuple] = None         # what to resolve again when an 'adjust' light is turned on by hand
+    once_key: Optional[str] = None              # 'on' from a 'set_once' / 'remember' entry: the key of that entry
+    once_full: bool = False                     # ... and light_data is its full send of the day
 
     # The decision failed with this exception. What was decided before it is in the other fields:
     # that part is applied, the light command itself is not sent, and the exception is raised.
