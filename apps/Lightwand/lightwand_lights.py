@@ -1183,7 +1183,7 @@ class Light:
             if light_properties is None:
                 return Target(**decided)
 
-            if light_properties.state in ('turn_on', 'adjust', 'none', 'adaptive', 'set_once', 'remember'):
+            if light_properties.state in ('turn_on', 'adjust', 'none', 'adaptive', 'pass', 'set_once', 'remember'):
                 automations = self.motionlight if isinstance(self.motionlight, List) else None
                 return replace(
                     self._resolve_automation_target(automations=automations, light_properties=light_properties, force_change = force_change),

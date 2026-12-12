@@ -309,6 +309,7 @@ New optional keys: `settle_time` (per light), `night_lock_start` and `night_lock
 
 #### Upgrading to Lightwand 2.5.0
 - New states `set_once` and `remember` for timed entries in `automations` and `motionlights` (see Setting `state`). Nothing changes for existing configurations.  
+- `state: pass` in `motionlights` now turns the light on with its `light_data` when motion starts and the light is off, as documented. Before, motion did nothing with `pass`.  
 
 ## 📈 Configuring Light Behavior
 
