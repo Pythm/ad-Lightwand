@@ -221,7 +221,9 @@ class Light:
         self._once_states: dict = {}                # key of a 'set_once' / 'remember' entry -> its state
         self._once_marker: Optional[dict] = None    # last full send: {'key', 'time', 'data'}
         self._remembered: dict = {}                 # key of a 'remember' entry -> light_data stored from the light
-        self._remember_last_look: Optional[dict] = None  # last look the light reported while on
+        self._remember_last_look: Optional[dict] = None  # last settled look the light reported while on
+        self._remember_pending: Optional[dict] = None    # newest look waiting for settle_time: {'look', 'key'}
+        self._remember_timer = None
         self._tag_once_entries(config)
 
         if self.lights[0].startswith('light.'):
@@ -467,17 +469,49 @@ class Light:
         return None
 
     def _remember_look(self, look: dict) -> None:
-        """ A look the light reported while on. Stores what changed since the last one when a 'remember'
-        entry steers the light. The first report only sets the starting point. """
+        """ A look the light reported while on. It is only used once the light has reported nothing new for
+        settle_time: a light that fades in reports a value from the middle of the fade first. """
 
         if not self._once_enabled or not look:
             return
+        if (
+            self._remember_pending is not None and self._remember_pending['look'] == look
+            and self._remember_timer is not None and self.ADapi.timer_running(self._remember_timer)
+        ):
+            # Same look again (Zigbee2MQTT also reports link quality and the like): keeps the running wait
+            return
+        cancel_timer_handler(ADapi = self.ADapi, handler = self._remember_timer)
+        self._remember_pending = {'look': copy.deepcopy(look), 'key': self._active_remember_key()}
+        if self.settle_time <= 0:
+            self._remember_timer = None
+            self._remember_settled()
+            return
+        self._remember_timer = self.ADapi.run_in(self._remember_settled, self.settle_time)
+
+    def _remember_drop_pending(self) -> None:
+        """ The light went off (or unavailable) before its look settled: that look is not used. """
+
+        cancel_timer_handler(ADapi = self.ADapi, handler = self._remember_timer)
+        self._remember_timer = None
+        self._remember_pending = None
+
+    def _remember_settled(self, **kwargs) -> None:
+        """ The light's look has been stable for settle_time. Stores what changed since the last settled look
+        when the same 'remember' entry steered the light when the look was reported and now.
+        The first look only sets the starting point. """
+
+        self._remember_timer = None
+        pending = self._remember_pending
+        self._remember_pending = None
+        if pending is None:
+            return
+        look = pending['look']
         previous = self._remember_last_look
         self._remember_last_look = copy.deepcopy(look)
         if previous is None:
             return
         key = self._active_remember_key()
-        if key is None:
+        if key is None or key != pending['key']:
             return
         stored = self._remembered.get(key)
         if stored is None:
@@ -491,6 +525,7 @@ class Light:
         """ Home Assistant lights with a 'remember' entry: every state / attribute change. """
 
         if not isinstance(new, dict) or new.get('state') != 'on':
+            self._remember_drop_pending()
             return
         self._remember_look(_remember_from_hass(new.get('attributes') or {}))
 
@@ -1976,8 +2011,11 @@ class MQTTLight(Light):
         if not isinstance(lux_data, dict):
             return
 
-        if lux_data.get('state') == 'ON' and 'remember' in self._once_states.values():
-            self._remember_look(_remember_from_mqtt(lux_data))
+        if 'remember' in self._once_states.values():
+            if lux_data.get('state') == 'ON':
+                self._remember_look(_remember_from_mqtt(lux_data))
+            elif lux_data.get('state') == 'OFF':
+                self._remember_drop_pending()
 
         """ Get your X / Y color from setting RGB light.
             Uncomment the if and log lines below """
