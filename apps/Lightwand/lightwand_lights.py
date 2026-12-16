@@ -519,7 +519,6 @@ class Light:
         new_stored, changed = _remember_merge(stored, previous, look)
         if new_stored != stored:
             self._remembered[key] = new_stored
-            self.ADapi.log(f"Remember {self.lights[0]} {key}: changed {sorted(changed)}, stored {new_stored}") ###
 
     def _remember_state_changed(self, entity, attribute, old, new, kwargs) -> None:
         """ Home Assistant lights with a 'remember' entry: every state / attribute change. """
