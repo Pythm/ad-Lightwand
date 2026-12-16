@@ -1,9 +1,9 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Union
 from pydantic import BaseModel
 
-State = Literal['turn_off', 'turn_on', 'adjust', 'lux_controlled', 'manual', 'pass', 'none', 'adaptive']
+State = Literal['turn_off', 'turn_on', 'adjust', 'lux_controlled', 'manual', 'pass', 'none', 'adaptive', 'set_once', 'remember']
 
 def filter_none(d: dict) -> dict:
     return {k: v for k, v in d.items() if v is not None}
@@ -85,33 +85,40 @@ class LightProperties:
             return self.brightness
         return 0
 
+_LIGHT_PROPERTY_KEYS = frozenset(LightProperties.__dataclass_fields__)
+_AUTOMATION_DEFAULTS = {
+    'time': '00:00:00',
+    'orLater': None,
+    'stoptime': '00:00:00',
+    'dimrate': None,
+    'fixed': False,
+}
+
 @dataclass(init=False)
 class Automation:
+    """ One entry of an automations / motionlights list. The YAML entry mixes the keys of the entry
+    itself (time, orLater, dimrate, fixed) with the keys of LightProperties (state, light_data, offset, ...).
+    Unknown keys are ignored. """
+
     time: str = '00:00:00'
-    state: State = 'none'
     orLater: Optional[str] = None
-    stoptime: str = '00:00:00'
+    stoptime: str = '00:00:00'      # accepted, never read
     dimrate: Optional[int] = None
     fixed: bool = False
 
     light_properties: LightProperties = field(default_factory=LightProperties, init=False)
 
     def __init__(self, **kwargs):
-        auto_kwargs, lm_kwargs = {}, {}
-        for k, v in kwargs.items():
-            if k in Automation.__dataclass_fields__:
-                auto_kwargs[k] = v
-            if k in LightProperties.__dataclass_fields__:
-                lm_kwargs[k] = v
+        for name, default in _AUTOMATION_DEFAULTS.items():
+            setattr(self, name, kwargs.get(name, default))
+        self.light_properties = LightProperties(
+            **{k: v for k, v in kwargs.items() if k in _LIGHT_PROPERTY_KEYS}
+        )
 
-        object.__setattr__(self, 'time', auto_kwargs.get('time', '00:00:00'))
-        object.__setattr__(self, 'state', auto_kwargs.get('state', 'none'))
-        object.__setattr__(self, 'orLater', auto_kwargs.get('orLater'))
-        object.__setattr__(self, 'stoptime', auto_kwargs.get('stoptime', '00:00:00'))
-        object.__setattr__(self, 'dimrate', auto_kwargs.get('dimrate'))
-        object.__setattr__(self, 'fixed', auto_kwargs.get('fixed', False))
-
-        self.light_properties = LightProperties(**lm_kwargs)
+    @property
+    def state(self) -> State:
+        """ The state of the entry. Stored once, in light_properties. """
+        return self.light_properties.state
 
 @dataclass
 class LightSpec:
@@ -123,7 +130,57 @@ class LightSpec:
     room_lux_constraint: Optional[float] = None
     conditions: Optional[List[str]] = None
     keep_on_conditions: Optional[List[str]] = None
-    options: Optional[List[str]] = None   # exclude_from_custom, night_motion, dim_while_motion
+    # night_motion, dim_while_motion, take_manual_control, verify_if_executed.
+    # A list in YAML; the builder turns it into {option: True}.
+    options: Optional[Dict[str, Any]] = None
     adaptive_switch: Optional[str] = None
     adaptive_sleep_mode: Optional[str] = None
     settle_time: int = 15                 # seconds the on/off state must be stable before it is trusted
+    # ToggleLights only. Set by the room, not read from the light dict by the builder.
+    toggle: Optional[int] = None
+    num_dim_steps: Optional[int] = None
+    toggle_speed: Optional[float] = None
+    prewait_toggle: Optional[float] = None
+
+@dataclass
+class RoomOptions:
+    """ What every light of a room gets from the configuration of the room. """
+
+    hass_namespace: str = 'default'
+    mqtt_namespace: str = 'mqtt'
+    night_motion: bool = False
+    dim_while_motion: bool = False
+    take_manual_control: bool = False
+    verify_if_executed: bool = False
+    random_turn_on_delay: int = 0
+    adaptive_switch: Optional[str] = None
+    adaptive_sleep_mode: Optional[str] = None
+
+@dataclass
+class LightConfig:
+    """ Everything one light is built from: its LightSpec with the options of the light applied
+    over the options of the room. Made by lightwand_factory.resolve_light_config. """
+
+    lights: List[str]
+    light_modes: Optional[List[LightMode]] = None
+    automations: Optional[List[Automation]] = None
+    motionlight: Optional[Union[List[Automation], LightProperties]] = None
+    lux_constraint: Optional[float] = None
+    room_lux_constraint: Optional[float] = None
+    conditions: Optional[List[str]] = None
+    keep_on_conditions: Optional[List[str]] = None
+    HASS_namespace: str = 'default'
+    MQTT_namespace: Optional[str] = None
+    night_motion: bool = False
+    dim_while_motion: bool = False
+    take_manual_control: bool = False
+    verify_if_executed: bool = False
+    random_turn_on_delay: int = 0
+    adaptive_switch: Optional[str] = None
+    adaptive_sleep_mode: Optional[str] = None
+    settle_time: int = 15
+    # ToggleLights only
+    toggle: Optional[int] = None
+    num_dim_steps: int = 3
+    toggle_speed: float = 1
+    prewait_toggle: float = 0

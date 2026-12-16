@@ -130,12 +130,21 @@ class OutdoorWeather:
         """ Listens for weather change from the weather app.
             https://github.com/Pythm/ad-Weather """
 
-        # The Weather app sends None for data it does not have
+        # The Weather app sends None for data it does not have. A value that is not a number keeps the previous one.
         rain = data.get('rain')
-        self.rain = float(rain) if rain is not None else 0.0
+        if rain is None:
+            self.rain = 0.0
+        else:
+            try:
+                self.rain = float(rain)
+            except (TypeError, ValueError):
+                pass
         lux = data.get('lux')
         if lux is not None and not self._own_lux_reporting():
-            self.out_lux = float(lux)
+            try:
+                self.out_lux = float(lux)
+            except (TypeError, ValueError):
+                pass
         self._reactToChange()
 
     def _own_lux_reporting(self) -> bool:

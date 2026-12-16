@@ -30,7 +30,7 @@ AppDaemon is a loosely coupled, multi-threaded, sandboxed Python execution envir
 
 ## 📦 Installation and Configuration
 
-1. Have Home Assistant and Appdaemon up and running
+1. Have Home Assistant and AppDaemon **4.5 or newer** up and running. Lightwand needs pydantic 2, which AppDaemon 4.5 and later include.
 
 2. `git clone` into your [AppDaemon](https://appdaemon.readthedocs.io/en/latest/) `apps` directory.
 2. Add configuration to a `.yaml` or `.toml` file to enable the `ElectricalManagement` module.
@@ -304,6 +304,14 @@ Nothing has to change in your YAML: every new option is optional and the default
 - An outdoor lux change that arrives during the 2 minute reaction limit or a mode delay is applied when it ends, instead of being lost.  
 New optional keys: `settle_time` (per light), `night_lock_start` and `night_lock_end` (room), and `any` / `all` as the first item in `conditions` / `keep_on_conditions`.  
 
+#### Upgrading to Lightwand 2.5.0
+Nothing has to change in your YAML. What you will notice:  
+- Lightwand now needs pydantic 2, which AppDaemon 4.5 and later include. Older AppDaemon versions are no longer supported.  
+- Bug fix: `state: pass` in `motionlights` now turns the light on with its `light_data` when motion starts and the light is off, as documented. Before, motion did nothing with `pass`. If you used `pass` to never turn the light on by motion and only turn it off when motion ends, use `state: adjust` instead.  
+- Sunrise and sunset times are now calculated once per day from that day's sun times, so an entry like `sunset + 00:30:00` changes the light exactly at its time.  
+- A rain or outdoor lux value that is not a number (`unavailable`, `unknown`) keeps the previous value.  
+- New states `set_once` and `remember` for timed entries in `automations` and `motionlights` (see Setting `state`).  
+
 ## 📈 Configuring Light Behavior
 
 ### 🔁 Setting `light_data`
@@ -337,6 +345,28 @@ Lightwand can be used together with the [Adaptive Lighting custom component for 
 - **`pass`**: Lightwand will apply the `light_data` as a "turn on" command, but **will not send a new command** if the light is already on. Lights running a program (e.g., "sunrise" effect in Philips Hue) will **restart the program** every time a new command is sent.
 - **`manual`**: Lightwand will **not interact** with the light in this mode. This includes motion start and motion end, and a failing `lux_constraint` or `conditions` does not turn the light off. A light with only `motionlights` also stays as it is when there is no motion, while its active motionlights state is `manual`. `manual` always wins over `motionlights`: if the active automation or mode is `manual`, motion does nothing, even if `motionlights` are defined.
 - **`lux_controlled`**: The light will be on if **lux levels are below the defined `lux_constraint`**.
+- **`set_once`**: Sends the `light_data` the first time the entry turns the light on each day. After that the light is only turned on, so it comes back the way someone last set it (effect, colour, brightness). A light that is already on is left as it is. The full `light_data` is sent again the next day, and when another entry or a mode has sent its own `light_data` in between (for example a party mode), so returning to the entry restores its look. Modes that do not turn the light on (`automagical`, `away`, `off` ...) do not count. `dimrate` is not used with this state.
+- **`remember`**: Works like `set_once`, but sends what the light last showed while the entry was active, instead of the `light_data`. Lightwand stores what changed: brightness on its own, a new effect replaces the colour, and a colour or gradient change drops the effect. Until something is stored, the `light_data` is sent. Changes are only stored while the light is on and the entry steers it (not in another mode, not in `night`, `fire` or `wash`). A change is stored once the light has reported the same look for `settle_time` (default 15 seconds), so the values a light reports while it fades in are not stored; a light turned off before that keeps nothing of the change. The stored data is kept over days and restarts (see Persistent Storage).
+
+> [!NOTE]
+> `set_once` and `remember` only work in entries with a `time`. Without a time it is a static setting and is treated as `turn_on`. They are not supported for `ToggleLights`.
+
+> [!IMPORTANT]
+> Anything that changes the light while a `remember` entry is active is stored, also another automation (for example a wake up light with a sunrise effect). With `set_once` the light comes back with that change on the next turn on. Set the time of the entry after the latest time such an automation can run.
+
+**Example**:
+```yaml
+      motionlights:
+      - time: '07:55:00'
+        state: remember
+        light_data:
+          brightness: 100
+          effect: colorloop
+      - time: '21:00:00'
+        light_data:
+          brightness: 60
+          effect: fireplace
+```
 
 **Example**:
 ```yaml
@@ -701,10 +731,13 @@ To define custom conditions, create a `listen_sensors` list for the sensors you 
 >   ```yaml
 >   keep_on_conditions:
 >     - all
->     - "self.get_state('input_boolean.guests') == 'on'"
->     - "self.now_is_between('18:00:00', '23:00:00')"
+>     - "self.ADapi.get_state('input_boolean.guests') == 'on'"
+>     - "self.ADapi.now_is_between('18:00:00', '23:00:00')"
 >   ```  
 > - Conditions are checked by a safe evaluator, not by Python `eval`. You can use `and`, `or`, `not`, comparisons including `in`, `is`, arithmetic (not `**`), `float()`, `int()`, `str()`, `len()` and similar, and read-only calls on `self` and `self.ADapi` such as `get_state`, `get_tracker_state`, `now_is_between`, `sun_up`. Calling services or anything starting with `_` is blocked. A condition that fails counts as `false` and is logged once as a warning.  
+> - What `self` is depends on where the expression is written:  
+>   - In a light's `conditions` and `keep_on_conditions`, `self` is the **light**. Use `self.ADapi.get_state(...)`, `self.ADapi.now_is_between(...)` and so on; `self.get_state(...)` does not exist on a light and counts as `false`.  
+>   - In the `constraints` of motion sensors, presence trackers and bed sensors, `self` is the **room** (an AppDaemon app), so both `self.get_state(...)` and `self.ADapi.get_state(...)` work.  
 
 ---
 
@@ -734,7 +767,7 @@ If you've configured all your lights to your liking, the automagical automation 
 ---
 
 ### 🔄 Persistent Storage  
-Each lightwand app will write the current light mode on termination to a json file and read it on initialization. Default location for json files is ```pyton {self.AD.config_dir}/persistent/lightwand/ ```. You can overrule this by defining `json_path`.  
+Each lightwand app will write the current light mode on termination to a json file and read it on initialization. The same file keeps the light data stored by `remember` and when `set_once` / `remember` last sent their full `light_data`. Default location for json files is ```pyton {self.AD.config_dir}/persistent/lightwand/ ```. You can overrule this by defining `json_path`.  
 The file is deliberately only written on termination (restart, reload or stop) and not on every mode change, so a Raspberry Pi with an SD card is not worn out. After a power cut or a killed container the room starts with the mode from the last clean stop. A missing, empty or broken file, or a stored mode that no longer exists, is ignored with a log message and the room starts in `automagical`.
 
 ### 🧱 Namespaces  
@@ -1002,7 +1035,7 @@ key | optional | type | default | introduced in | description
 `room_lux_constraint` | True | int | | v1.0.0 | Room lux constraint. The room's own light is seen by the room lux sensor, see the note under the conditions example
 `conditions` | True | list | | v1.0.0 | Conditions as if statement. Inherits Appdaemon Api as ADapi. First item can be `any` or `all` (default `all`)
 `keep_on_conditions` | True | list | | v2.4.0 | Keeps the light on when met, even if the lux constraint would turn it off. First item can be `any` or `all` (default `any`)
-`settle_time` | True | int | 15 | v2.4.0 | Seconds the on/off state and brightness reported by the light must be stable before Lightwand trusts it. Some dimmers keep changing their value after a new command. Only affects confirmation and manual change detection, never whether a command is sent
+`settle_time` | True | int | 15 | v2.4.0 | Seconds the on/off state and brightness reported by the light must be stable before Lightwand trusts it. Some dimmers keep changing their value after a new command. Only affects confirmation and manual change detection, never whether a command is sent. `remember` also waits this long before it stores a change
 `toggle_speed` | True | float | 1 | v1.1.4 | Set time in seconds between each toggle. Supports sub second with 0.x
 ---
 

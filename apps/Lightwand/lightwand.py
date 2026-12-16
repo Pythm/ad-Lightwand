@@ -3,24 +3,21 @@
     @Pythm / https://github.com/Pythm
 """
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 from appdaemon.plugins.hass.hassapi import Hass
+from dataclasses import replace
 import json
 import os
-from typing import List, Iterable, Set
+from typing import Set
 
 from translations_lightmodes import translations
 from weather_data import OutdoorWeather
 
 from lightwand_utils import _parse_mode_and_room, cancel_timer_handler, cancel_listen_handler
 from lightwand_builder import _convert_dict_to_light_spec
-from lightwand_factory import build_light
-from lightwand_config import LightSpec, Sensor
-
-from lightwand_lights import Light
-from lightwand_lights import MQTTLight
-from lightwand_lights import ToggleLight
+from lightwand_factory import make_light
+from lightwand_config import RoomOptions, Sensor
 
 from ast_evaluator import safe_eval_logged
 
@@ -180,7 +177,7 @@ class Room(Hass):
         )
 
         self.listen_sensors = self.args.get('listen_sensors', [])
-        self.mediaplayers:dict = self.args.get('mediaplayers', [])
+        self.mediaplayers:list = self.args.get('mediaplayers', [])
 
         # (YAML key, light class options). The order is the order the lights are built in.
         light_lists = (
@@ -190,21 +187,25 @@ class Room(Hass):
             ('IKEAMQTTLights', {'mqtt_plugin': self.mqtt, 'ikea': True}),
             ('IKEALights', {'ikea': True}),
         )
+        room_options = RoomOptions(
+            hass_namespace = self.HASS_namespace,
+            mqtt_namespace = MQTT_namespace,
+            night_motion = night_motion,
+            dim_while_motion = dim_while_motion,
+            take_manual_control = take_manual_control,
+            verify_if_executed = verify_if_executed,
+            random_turn_on_delay = random_turn_on_delay,
+            adaptive_switch = adaptive_switch,
+            adaptive_sleep_mode = adaptive_sleep_mode,
+        )
         for key, kind in light_lists:
             for raw in self.args.get(key, []):
                 light = self._build_light_from_yaml(
                     raw = raw,
+                    room = room_options,
                     mqtt_plugin = kind.get('mqtt_plugin'),
                     toggle = kind.get('toggle', False),
                     ikea = kind.get('ikea', False),
-                    mqtt_namespace = MQTT_namespace,
-                    adaptive_switch = adaptive_switch,
-                    adaptive_sleep_mode = adaptive_sleep_mode,
-                    night_motion = night_motion,
-                    dim_while_motion = dim_while_motion,
-                    take_manual_control = take_manual_control,
-                    verify_if_executed = verify_if_executed,
-                    random_turn_on_delay = random_turn_on_delay,
                 )
                 if light is not None:
                     self.roomlight.append(light)
@@ -304,11 +305,10 @@ class Room(Hass):
                 self._process_sensor(sensor, motion_data)
 
 
-    def _build_light_from_yaml(self, raw: dict, mqtt_plugin, toggle: bool, ikea: bool,
-                               mqtt_namespace: str, adaptive_switch, adaptive_sleep_mode,
-                               night_motion, dim_while_motion, take_manual_control,
-                               verify_if_executed, random_turn_on_delay):
+    def _build_light_from_yaml(self, raw: dict, room: RoomOptions, mqtt_plugin = None,
+                               toggle: bool = False, ikea: bool = False):
         """ Builds one light from a MQTTLights / Lights / ToggleLights / IKEA*Lights entry.
+        *room*: the options every light of the room gets.
         Returns None when enable_light_control says the light is not to be controlled. """
 
         if 'enable_light_control' in raw:
@@ -323,22 +323,13 @@ class Room(Hass):
             spec.toggle_speed = raw.get('toggle_speed', 1)
             spec.prewait_toggle = raw.get('prewait_toggle', 0)
             # Toggle lights have no brightness to check
-            take_manual_control = False
-            verify_if_executed = False
-        return build_light(api = self,
-                           spec = spec,
-                           mqtt_namespace = mqtt_namespace,
-                           hass_namespace = self.HASS_namespace,
-                           mqtt_plugin = mqtt_plugin,
-                           adaptive_switch = adaptive_switch,
-                           adaptive_sleep_mode = adaptive_sleep_mode,
-                           night_motion = night_motion,
-                           dim_while_motion = dim_while_motion,
-                           take_manual_control = take_manual_control,
-                           verify_if_executed = verify_if_executed,
-                           random_turn_on_delay = random_turn_on_delay,
-                           weather = self.weather,
-                           ikea = ikea)
+            room = replace(room, take_manual_control = False, verify_if_executed = False)
+        return make_light(api = self,
+                          spec = spec,
+                          room = room,
+                          weather = self.weather,
+                          mqtt_plugin = mqtt_plugin,
+                          ikea = ikea)
 
     def _parse_bed_sensors(self):
         raw = self.args.get('bed_sensors', [])
@@ -418,6 +409,11 @@ class Room(Hass):
             mode = translations.automagical
         self.LIGHT_MODE = mode
 
+        remember = lightwand_data.get('remember')
+        if isinstance(remember, dict):
+            for light in self.roomlight:
+                light._once_import(remember.get(light.lights[0]))
+
         # Stored lux is only a fallback until an own lux sensor has reported
         if 'lux' in lightwand_data and not self.weather._own_lux_reporting():
             try:
@@ -433,6 +429,17 @@ class Room(Hass):
             'mode' : getattr(self, 'LIGHT_MODE', translations.automagical),
             'lux' : weather.out_lux if weather is not None else None
         }
+        # States 'set_once' / 'remember': last full send and the light_data stored from the lights
+        remember: dict = {}
+        for light in getattr(self, 'roomlight', []):
+            try:
+                data = light._once_export()
+            except Exception:
+                data = None
+            if data:
+                remember[light.lights[0]] = data
+        if remember:
+            lightwand_data['remember'] = remember
         tmp_storage = f"{self.json_storage}.tmp"
         try:
             os.makedirs(os.path.dirname(self.json_storage) or '.', exist_ok = True)
@@ -509,6 +516,7 @@ class Room(Hass):
                 self.roomtype == 'bedroom' and
                 self.now_is_between(self.night_lock_start, self.night_lock_end)
             ):
+                self.log(f"Night lock: {self.name} stays in night, ignores {modename}") ###
                 return
             # Waiting for bedsensors to be empty before ending night
             if (
@@ -693,6 +701,7 @@ class Room(Hass):
         if self._bed_occupied():
             return
         modename = self.getOutOfBedMode or translations.automagical
+        self.log(f"Bed exited: {self.name} changes to {modename}") ###
         self._cancel_bed_wait()
 
         self.LIGHT_MODE = modename
@@ -716,6 +725,7 @@ class Room(Hass):
         """ Room stays in night until the bed is exited, then applies *modename* (newest wins). """
 
         self._cancel_bed_wait()
+        self.log(f"Bed occupied: {self.name} stays in night, {modename} waits until the bed is exited") ###
         for sensor in self.bed_sensors:
             sensor.handler = self.listen_state(
                 self.out_of_bed,
