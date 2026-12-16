@@ -304,12 +304,13 @@ Nothing has to change in your YAML: every new option is optional and the default
 - An outdoor lux change that arrives during the 2 minute reaction limit or a mode delay is applied when it ends, instead of being lost.  
 New optional keys: `settle_time` (per light), `night_lock_start` and `night_lock_end` (room), and `any` / `all` as the first item in `conditions` / `keep_on_conditions`.  
 
-#### Upgrading to Lightwand 2.4.1
-- Sunrise and sunset times are now calculated once per day from that day's sun times, so an entry like `sunset + 00:30:00` changes the light exactly at its time.  
-
 #### Upgrading to Lightwand 2.5.0
-- New states `set_once` and `remember` for timed entries in `automations` and `motionlights` (see Setting `state`). Nothing changes for existing configurations.  
-- `state: pass` in `motionlights` now turns the light on with its `light_data` when motion starts and the light is off, as documented. Before, motion did nothing with `pass`.  
+Nothing has to change in your YAML. What you will notice:  
+- Lightwand now needs pydantic 2, which AppDaemon 4.5 and later include. Older AppDaemon versions are no longer supported.  
+- Bug fix: `state: pass` in `motionlights` now turns the light on with its `light_data` when motion starts and the light is off, as documented. Before, motion did nothing with `pass`. If you used `pass` to never turn the light on by motion and only turn it off when motion ends, use `state: adjust` instead.  
+- Sunrise and sunset times are now calculated once per day from that day's sun times, so an entry like `sunset + 00:30:00` changes the light exactly at its time.  
+- A rain or outdoor lux value that is not a number (`unavailable`, `unknown`) keeps the previous value.  
+- New states `set_once` and `remember` for timed entries in `automations` and `motionlights` (see Setting `state`).  
 
 ## 📈 Configuring Light Behavior
 
