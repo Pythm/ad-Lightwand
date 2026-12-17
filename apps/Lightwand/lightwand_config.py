@@ -155,6 +155,7 @@ class RoomOptions:
     random_turn_on_delay: int = 0
     adaptive_switch: Optional[str] = None
     adaptive_sleep_mode: Optional[str] = None
+    hold_off_by_hand: bool = False        # roomtype bedroom: a light turned off by hand stays off
 
 @dataclass
 class LightConfig:
@@ -179,6 +180,7 @@ class LightConfig:
     adaptive_switch: Optional[str] = None
     adaptive_sleep_mode: Optional[str] = None
     settle_time: int = 15
+    hold_off_by_hand: bool = False        # from the room (bedroom), not an option of the light
     # ToggleLights only
     toggle: Optional[int] = None
     num_dim_steps: int = 3

@@ -3,7 +3,7 @@
     @Pythm / https://github.com/Pythm
 """
 
-__version__ = "2.5.0"
+__version__ = "2.6.0"
 
 from appdaemon.plugins.hass.hassapi import Hass
 from dataclasses import replace
@@ -197,6 +197,8 @@ class Room(Hass):
             random_turn_on_delay = random_turn_on_delay,
             adaptive_switch = adaptive_switch,
             adaptive_sleep_mode = adaptive_sleep_mode,
+            # Bedroom: a light Lightwand has on that is turned off by hand stays off until a new mode
+            hold_off_by_hand = self.roomtype == 'bedroom',
         )
         for key, kind in light_lists:
             for raw in self.args.get(key, []):
@@ -324,6 +326,7 @@ class Room(Hass):
             spec.prewait_toggle = raw.get('prewait_toggle', 0)
             # Toggle lights have no brightness to check
             room = replace(room, take_manual_control = False, verify_if_executed = False)
+            room = replace(room, hold_off_by_hand = False)
         return make_light(api = self,
                           spec = spec,
                           room = room,
@@ -772,7 +775,7 @@ class Room(Hass):
                 cancel_timer_handler(ADapi = self, handler = tracker.handler)
                 tracker.handler = None
                 for light in self.roomlight:
-                    light.setLightMode(lightmode = 'presence')
+                    light._set_overlay_mode('presence')
                 tracker_delay:int = getattr(tracker, 'delay', 300)
                 tracker.handler = self.run_in(self.MotionEnd, tracker_delay, sensor = tracker)
                 return
@@ -887,15 +890,19 @@ class Room(Hass):
         if self.LIGHT_MODE in (translations.automagical, translations.reset) or self.LIGHT_MODE.startswith(translations.night):
             for mediaplayer in self.mediaplayers:
                 if self.get_state(mediaplayer['mediaplayer'], namespace = self.HASS_namespace) not in ('off', 'idle', 'paused', 'unavailable', 'unknown'):
+                    force_change = self.LIGHT_MODE == translations.reset
                     for light in self.roomlight:
                         if ((light.checkConditions(light.conditions) and light.checkLuxConstraints()) or
                             light.current_keep_on_Condition or
                             light.is_manual(lightmode = mediaplayer['mode'])
                         ):
-                            force_change = self.LIGHT_MODE == translations.reset
-                            light.setLightMode(lightmode = mediaplayer['mode'], force_change = force_change)
+                            light._set_overlay_mode(mediaplayer['mode'], force_change = force_change, reset = force_change)
                         else:
-                            light.turn_off_lights()
+                            if force_change:
+                                light._end_manual_override('reset', resend = True)
+                            if not light.manual_override:
+                                # A light in manual override is left as it is
+                                light.turn_off_lights()
 
                     return False
         return True

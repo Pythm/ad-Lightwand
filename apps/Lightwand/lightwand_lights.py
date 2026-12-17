@@ -129,10 +129,16 @@ def _remember_from_hass(attributes: dict) -> dict:
 
 def _remember_merge(stored: dict, previous: dict, new: dict) -> Tuple[dict, Set[str]]:
     """ Applies what changed between two reported looks (*previous* -> *new*) to *stored*.
-    Brightness is stored on its own. A new effect replaces the colour keys; a colour / gradient change with
-    the same effect replaces the colour keys and drops the effect. Returns (new stored data, changed keys). """
+    Returns (new stored data, changed keys). """
 
     changed: Set[str] = {k for k in set(previous) | set(new) if previous.get(k) != new.get(k)}
+    return _look_apply(stored, new, changed), changed
+
+def _look_apply(stored: dict, new: dict, changed: Set[str]) -> dict:
+    """ Applies the *changed* keys of a reported look (*new*) to *stored* light_data.
+    Brightness is stored on its own. A new effect replaces the colour keys; a colour / gradient change with
+    the same effect replaces the colour keys and drops the effect. """
+
     result = copy.deepcopy(stored)
     if 'brightness' in changed and 'brightness' in new:
         result['brightness'] = new['brightness']
@@ -149,7 +155,98 @@ def _remember_merge(stored: dict, previous: dict, new: dict) -> Tuple[dict, Set[
             for key in colour_changed:
                 if key in new:
                     result[key] = copy.deepcopy(new[key])
-    return result, changed
+    return result
+
+# ---- Manual control (take_manual_control)
+# A reported brightness more than this from the commanded one, after the light had followed the command,
+# was set by hand.
+_MANUAL_BRIGHTNESS_THRESHOLD = 10
+# How far a reported colour may be from the previous settled value, or from the value Lightwand sent, and
+# still be the same colour. Lamps report rounded values and show the nearest colour they can; a colour
+# picked by hand is far outside these.
+_LOOK_TOLERANCE = {
+    'xy': 0.01,         # CIE x and y, each. Zigbee stores them in 1/65535 steps, integrations round to 3-4
+                        # decimals (about 0.001); neighbouring colours of a colour wheel are 0.02 or more apart
+    'mired': 5,         # colour temperature. Kelvin is compared as mireds (1 000 000 / K), the unit the lamps
+                        # use: 5 mired is 36 K at 2700 K and 210 K at 6500 K. Covers the kelvin <-> mired
+                        # rounding (under 1 mired) and lamps that step by a few mireds
+    'hue': 5,           # hue in degrees, around the circle. Zigbee hue has 1.4 degree steps
+    'saturation': 5,    # saturation in percent. Zigbee saturation has 0.4 percent steps
+    'rgb': 10,          # each of r, g, b (and w) from 0 to 255. Integrations calculate rgb from xy / hs,
+                        # which rounds more than the lamp's own values
+}
+
+def _numbers_close(a, b, tolerance: float) -> bool:
+    return len(a) == len(b) and all(abs(float(x) - float(y)) <= tolerance for x, y in zip(a, b))
+
+def _hue_saturation_close(hue_a, sat_a, hue_b, sat_b) -> bool:
+    hue = abs(float(hue_a) - float(hue_b)) % 360
+    return (
+        min(hue, 360 - hue) <= _LOOK_TOLERANCE['hue']
+        and abs(float(sat_a) - float(sat_b)) <= _LOOK_TOLERANCE['saturation']
+    )
+
+def _look_value_equal(key: str, a, b) -> bool:
+    """ True when two values of a look key (reported or sent) are the same effect / colour within
+    _LOOK_TOLERANCE. Values that can not be compared as numbers are compared as they are. """
+
+    if key == 'effect':
+        return (None if a in _NO_EFFECT else a) == (None if b in _NO_EFFECT else b)
+    if a is None or b is None:
+        return a is None and b is None
+    try:
+        if key in ('color_temp_kelvin', 'kelvin'):
+            return abs(1000000 / float(a) - 1000000 / float(b)) <= _LOOK_TOLERANCE['mired']
+        if key == 'color_temp':
+            return abs(float(a) - float(b)) <= _LOOK_TOLERANCE['mired']
+        if key == 'xy_color':
+            return _numbers_close(a, b, _LOOK_TOLERANCE['xy'])
+        if key == 'hs_color':
+            return len(a) == len(b) == 2 and _hue_saturation_close(a[0], a[1], b[0], b[1])
+        if key in ('rgb_color', 'rgbw_color', 'rgbww_color'):
+            return _numbers_close(a, b, _LOOK_TOLERANCE['rgb'])
+        if key == 'color' and isinstance(a, dict) and isinstance(b, dict):
+            if all(k in a and k in b for k in ('x', 'y')):
+                return _numbers_close((a['x'], a['y']), (b['x'], b['y']), _LOOK_TOLERANCE['xy'])
+            if all(k in a and k in b for k in ('hue', 'saturation')):
+                return _hue_saturation_close(a['hue'], a['saturation'], b['hue'], b['saturation'])
+            if all(k in a and k in b for k in ('r', 'g', 'b')):
+                return _numbers_close((a['r'], a['g'], a['b']), (b['r'], b['g'], b['b']), _LOOK_TOLERANCE['rgb'])
+    except (TypeError, ValueError, ZeroDivisionError):
+        pass
+    return a == b
+
+def _command_shows(own: dict, shown: dict) -> Set[str]:
+    """ Which parts of its look ('colour', 'effect') a light shows as Lightwand's last command asked for.
+    *own*: the light_data that was sent. *shown*: everything the light reported (the attributes of a
+    Home Assistant light, the payload of a Zigbee2MQTT light), so a colour is found in the form it was
+    sent in, whatever colour mode the light reports. """
+
+    explained: Set[str] = set()
+    if 'effect' in own and _look_value_equal('effect', own['effect'], shown.get('effect')):
+        explained.add('effect')
+    color_mode = shown.get('color_mode')
+    for key, value in own.items():
+        if key not in _COLOUR_KEYS:
+            continue
+        reported = shown.get(key)
+        # Zigbee2MQTT keeps the value of the colour mode the light has left in its payload
+        if key == 'color_temp' and color_mode not in (None, 'color_temp'):
+            continue
+        if key == 'color' and color_mode == 'color_temp':
+            continue
+        if key == 'kelvin':
+            key, reported = 'color_temp_kelvin', shown.get('color_temp_kelvin')
+        elif key == 'color_temp' and reported is None and shown.get('color_temp_kelvin') is not None:
+            # Mireds sent to a Home Assistant light that reports kelvin
+            try:
+                key, value, reported = 'color_temp_kelvin', 1000000 / float(value), shown['color_temp_kelvin']
+            except (TypeError, ValueError, ZeroDivisionError):
+                continue
+        if reported is not None and _look_value_equal(key, value, reported):
+            explained.add('colour')
+            break
+    return explained
 
 def _is_zwave_topic(topic: str) -> bool:
     """ Z-Wave style MQTT topics. Everything else is treated as Zigbee2MQTT style. """
@@ -158,6 +255,9 @@ def _is_zwave_topic(topic: str) -> bool:
 
 class Light:
     """ Parent class for lights. """
+
+    # The on / off state comes from a listener with a duration: it has been stable for settle_time
+    _on_off_is_settled: bool = True
 
     def __init__(self, api, config: LightConfig, weather):
 
@@ -199,6 +299,19 @@ class Light:
         self.is_turned_on_by_automation:bool = None
         self.automation_set:bool = False
         self.manual_override = False
+        # ----- Manual control. manual_override is the public flag, the rest is kept here.
+        self._hold_off_by_hand: bool = bool(getattr(config, 'hold_off_by_hand', False))  # bedroom: off by hand stays off
+        self._lock_kind: Optional[str] = None       # 'full': nothing is sent. 'look': the look is kept, motion still
+                                                    # turns the light on and off. None with the flag set: full
+        self._manual_look: Optional[dict] = None    # look lock: what motion sends when it turns the light on
+        self._requested_mode: Optional[str] = None  # last mode the room asked for (not a media player / presence mode)
+        self._overlay_request: bool = False         # the request is a media player / presence mode
+        self._cmd_serial: int = 0                   # counts own on / off commands: a change by hand only counts
+                                                    # when no command came after it
+        self._onoff_candidate: Optional[dict] = None    # on / off by hand that waits for settle_time (MQTT)
+        self._look_candidate: Optional[dict] = None     # brightness by hand that waits for settle_time
+        self._zwave_value: bool = False             # Z-Wave style MQTT light: its reported value is not compared
+        self._report_serial: int = -1               # _cmd_serial when the brightness check was last (re)started (MQTT)
         self.check_brightness_value_handler = None
         self.brightness:int = 0
         self.transition_time:int = 0
@@ -225,6 +338,11 @@ class Light:
         self._remember_pending: Optional[dict] = None    # newest look waiting for settle_time: {'look', 'key'}
         self._remember_timer = None
         self._tag_once_entries(config)
+        self._has_remember: bool = 'remember' in self._once_states.values()
+        # take_manual_control: a colour / effect set by hand is found in the settled looks, as 'remember' does
+        self._watch_by_hand: bool = bool(self.take_manual_control) and not getattr(config, 'toggle', None)
+        self._look_serial: int = -1                 # _cmd_serial when the last look settled
+        self._al_controls: bool = False             # Adaptive Lighting has the light (state 'adaptive')
 
         if self.lights[0].startswith('light.'):
             self.dimmable_light = True
@@ -249,8 +367,8 @@ class Light:
             self.is_on = self.ADapi.get_state(self.lights[0], namespace = self.HASS_namespace) == 'on'
         self.is_turned_on_by_automation = self.is_on
 
-        if self.lights[0].startswith('light.') and 'remember' in self._once_states.values():
-            # Own listener: the brightness listener above keeps its behaviour for every light.
+        if self.lights[0].startswith('light.') and (self._has_remember or self._watch_by_hand):
+            # Own listener, one for both uses: the brightness listener above keeps its behaviour for every light.
             self.ADapi.listen_state(self._remember_state_changed, self.lights[0],
                 attribute = 'all',
                 namespace = self.HASS_namespace
@@ -468,9 +586,10 @@ class Light:
                 return key
         return None
 
-    def _remember_look(self, look: dict) -> None:
+    def _remember_look(self, look: dict, shown: Optional[dict] = None) -> None:
         """ A look the light reported while on. It is only used once the light has reported nothing new for
-        settle_time: a light that fades in reports a value from the middle of the fade first. """
+        settle_time: a light that fades in reports a value from the middle of the fade first.
+        *shown*: everything the light reported with it (attributes / payload). """
 
         if not self._once_enabled or not look:
             return
@@ -481,7 +600,11 @@ class Light:
             # Same look again (Zigbee2MQTT also reports link quality and the like): keeps the running wait
             return
         cancel_timer_handler(ADapi = self.ADapi, handler = self._remember_timer)
-        self._remember_pending = {'look': copy.deepcopy(look), 'key': self._active_remember_key()}
+        self._remember_pending = {
+            'look': copy.deepcopy(look),
+            'key': self._active_remember_key() if self._has_remember else None,
+            'shown': shown,
+        }
         if self.settle_time <= 0:
             self._remember_timer = None
             self._remember_settled()
@@ -508,7 +631,13 @@ class Light:
         look = pending['look']
         previous = self._remember_last_look
         self._remember_last_look = copy.deepcopy(look)
+        commanded_since = self._look_serial != self._cmd_serial
+        self._look_serial = self._cmd_serial
         if previous is None:
+            return
+        if self._watch_by_hand:
+            self._look_settled_by_hand(previous, look, pending.get('shown') or {}, commanded_since)
+        if not self._has_remember:
             return
         key = self._active_remember_key()
         if key is None or key != pending['key']:
@@ -522,12 +651,13 @@ class Light:
             self.ADapi.log(f"Remember {self.lights[0]} {key}: changed {sorted(changed)}, stored {new_stored}") ###
 
     def _remember_state_changed(self, entity, attribute, old, new, kwargs) -> None:
-        """ Home Assistant lights with a 'remember' entry: every state / attribute change. """
+        """ Home Assistant lights with a 'remember' entry or take_manual_control: every state / attribute change. """
 
         if not isinstance(new, dict) or new.get('state') != 'on':
             self._remember_drop_pending()
             return
-        self._remember_look(_remember_from_hass(new.get('attributes') or {}))
+        attributes = new.get('attributes') or {}
+        self._remember_look(_remember_from_hass(attributes), attributes)
 
     def _once_yaml_light_data(self, key: str) -> dict:
         """ light_data of the entry with *key* as written in the YAML (empty when there is none). """
@@ -979,24 +1109,101 @@ class Light:
         """ The decision of the light for one request: what to do in *lightmode*, with *motion* while motion
         steers the light. Changes nothing and does not raise (see Target.error): _apply carries it out. """
 
+        if self.manual_override:
+            return self._locked_target(lightmode, force_change, motion)
         if motion:
             return self._resolve_motion_target(lightmode, force_change)
         return self._resolve_mode_target(lightmode, force_change)
 
+    def _locked_target(self, lightmode: str, force_change: bool, motion: bool = False) -> Target:
+        """ Manual override: what a request does to the light. Changes nothing.
+        Everything locked (turned on / off by hand): nothing is sent. The light mode is only stored when it
+        is the one the light already has: a mode the light does not define, a media player mode or the
+        presence mode is not taken over.
+        Look lock (brightness, colour or effect set by hand): motion still decides on and off.
+        - Motion that would turn the light on, after Lightwand turned it off: on with the manual look.
+        - Motion has ended and the light is to be off without motion: off.
+        Anything else (lux, conditions, timers, the same mode again): nothing is sent. """
+
+        leave = Target(
+            action = 'leave',
+            lightmode = lightmode if lightmode == self.lightmode else None,
+            adaptive_off = self.has_adaptive_state,
+            adjust_active = False
+        )
+        if self._lock_kind != 'look':
+            return leave
+
+        if motion:
+            target = self._resolve_motion_target(lightmode, force_change)
+            # What motion stores about itself is kept, the command is not
+            kept = Target(
+                motion = target.motion,
+                were_motion = target.were_motion,
+                conditions = target.conditions,
+                lightmode = target.lightmode,
+                error = target.error
+            )
+            if (
+                target.error is None
+                and target.action in ('on', 'adaptive', 'max')
+                and self.is_turned_on_by_automation is False
+            ):
+                return replace(kept,
+                    action = 'on',
+                    light_data = copy.deepcopy(self._manual_look) or None,
+                    stop_dim = True,
+                    adaptive_off = self.has_adaptive_state,
+                    adjust_active = False
+                )
+            return kept
+
+        if self.wereMotion and not self.motion and self.motionlight:
+            # Motion has ended: what the light is to do without motion
+            target = self._resolve_mode_target(lightmode, force_change)
+            if target.error is not None or target.action == 'off':
+                return target
+            return replace(leave, lightmode = target.lightmode or leave.lightmode, were_motion = False)
+        return leave
+
+    def _set_overlay_mode(self, lightmode: str, force_change: bool = False, reset: bool = False) -> None:
+        """ A media player mode or the presence mode from the room. It is applied like any light mode, but
+        it is not a new mode for a manual override: the room is still in its own mode. *reset*: the room
+        was reset, which ends a manual override. """
+
+        if reset:
+            self._requested_mode = translations.automagical
+            self._end_manual_override('reset', resend = True)
+        self._overlay_request = True
+        try:
+            self.setLightMode(lightmode = lightmode, force_change = force_change)
+        finally:
+            self._overlay_request = False
+
     def _begin_request(self, lightmode: str, force_change: bool, motion: bool = False) -> Tuple[str, bool]:
         """ First step of setLightMode / setMotion (*motion*): what is done before anything is decided.
         Returns the light mode to decide for and if the change is forced.
-        A reset or a new light mode ends a manual override. Without motion a new light mode also stops
-        a running dim and turns the Adaptive Lighting sleep switch off when the mode is not a night mode. """
+        A reset or a new mode name from the room ends a manual override. A mode the light does not define
+        (it is stored as automagical), the same mode again, a media player mode and the presence mode do not.
+        Without motion a new light mode also stops a running dim and turns the Adaptive Lighting sleep
+        switch off when the mode is not a night mode. """
 
         if lightmode == 'none': # Same lightmode
             return self.lightmode, force_change
         if lightmode == translations.reset: # Reset to automagical
-            self.manual_override = False
+            self._requested_mode = translations.automagical
+            self._end_manual_override('reset', resend = True)
             return translations.automagical, True
+        if lightmode != self._requested_mode and not self._overlay_request: # New mode name from the room
+            self._requested_mode = lightmode
+            # A change by hand that has not settled before the new mode does not lock after it
+            self._onoff_candidate = None
+            self._look_candidate = None
+            if self.manual_override:
+                self._end_manual_override(f"new mode {lightmode}", resend = True)
+                force_change = True
         if lightmode != self.lightmode: # New lightmode
             force_change = True
-            self.manual_override = False
             if not motion:
                 self._stop_dim_by_one()
                 if self.adaptive_sleep_mode is not None and not lightmode.startswith(translations.night):
@@ -1020,8 +1227,8 @@ class Light:
 
         decided: dict = {}
         try:
-            if lightmode == self.lightmode and self.manual_override or lightmode == translations.custom:
-                # Light manually adjusted or Custom mode ->
+            if lightmode == translations.custom:
+                # Custom mode (a light in manual override never gets here, see _decide_target) ->
                 # Turns off all automation and keeps the light as it currently is.
                 return Target(action = 'leave', lightmode = lightmode, adaptive_off = self.has_adaptive_state, adjust_active = False)
 
@@ -1107,7 +1314,7 @@ class Light:
         """ Sets motion lights when motion is detected. """
 
         lightmode, force_change = self._begin_request(lightmode, force_change, motion = True)
-        if not (lightmode == self.lightmode and self.manual_override): # Not when the light is manually adjusted
+        if not self.manual_override or self._lock_kind == 'look': # Not when the light is turned on / off by hand
             self.motion = True
             self._apply(self._decide_target(lightmode, force_change, motion = True))
         self._schedule_active_list()
@@ -1423,11 +1630,13 @@ class Light:
                 self.setAdaptiveLightingOff()
 
         elif action == 'off':
+            self._al_controls = False
             if target.adaptive_off:
                 self.setAdaptiveLightingOff()
             self.turn_off_lights()
 
         elif action == 'on':
+            self._al_controls = False
             if target.adaptive_off:
                 self.setAdaptiveLightingOff()
             if target.adjust_args is not None:
@@ -1442,6 +1651,8 @@ class Light:
                 self.turn_on_lights(light_data = target.light_data)
 
         elif action == 'adaptive':
+            # Adaptive Lighting changes the look from here on: that is not a change by hand
+            self._al_controls = True
             self.turn_on_lights()
             if target.warn_once is not None:
                 self._warn_once(*target.warn_once)
@@ -1453,6 +1664,7 @@ class Light:
                 )
 
         elif action == 'max':
+            self._al_controls = False
             self.turn_on_lights_at_max()
 
         elif action == 'sleep_on':
@@ -1598,6 +1810,8 @@ class Light:
 
         targetBrightness = kwargs['targetBrightness']
         if 'brightness' in self.current_light_data and not self.manual_override:
+            if self._held_by_hand():
+                return
             if self.current_light_data['brightness'] > targetBrightness:
                 light_data = copy.deepcopy(self.current_light_data)
                 diff = abs(self.brightness - light_data['brightness'])
@@ -1613,6 +1827,8 @@ class Light:
 
         targetBrightness = kwargs['targetBrightness']
         if 'brightness' in self.current_light_data and not self.manual_override:
+            if self._held_by_hand():
+                return
             if self.current_light_data['brightness'] < targetBrightness:
                 light_data = copy.deepcopy(self.current_light_data)
                 diff = abs(light_data['brightness'] - self.brightness)
@@ -1655,16 +1871,227 @@ class Light:
                     oldBrightness=current_brightness,
                     newBrightness=self.brightness,
                 )
-            # Flag manual override when the change exceeds ±10
-            if diff > 10 and self.take_manual_control and self.automation_set:
-                self.ADapi.log(f"Manual Override detected for {self.lights[0]} with new brightness {self.brightness}", level = 'INFO')
-                self.manual_override = True
+        # A change of more than ±10 is a manual override when it is still there after settle_time
+        if self.take_manual_control and self._brightness_by_hand():
+            self._look_candidate_start()
+
+    # ---- Manual control: changes by hand
+    def _end_manual_override(self, reason: str, resend: bool = False) -> None:
+        """ Ends a manual override. Nothing to do when there is none.
+        *resend*: the automation takes the light back (new mode, reset). The light does not show the last
+        command any more, so that command is forgotten and the next one is sent also when it is the same. """
+
+        if self.manual_override:
+            self.ADapi.log(f"Manual Override ended for {self.lights[0]}: {reason}", level = 'INFO')
+            if resend:
+                self.current_light_data = {}
+        self.manual_override = False
+        self._lock_kind = None
+        self._manual_look = None
+
+    def _by_hand_ignored(self) -> bool:
+        """ True while nothing counts as changed by hand: commands that were decided have not been sent
+        yet (the steps of an IKEA light, random_turn_on_delay), or the active state is 'manual'. """
+
+        for handler in self.pending_command_handlers:
+            if self.ADapi.timer_running(handler):
+                return True
+        try:
+            return self.is_manual(motion = self.motion)
+        except Exception:
+            return False
+
+    def _brightness_by_hand(self) -> bool:
+        """ True when the light shows a brightness Lightwand did not ask for: more than the threshold from
+        the commanded brightness, after the light had followed that command (automation_set: the light
+        showed the commanded brightness when its last report was checked).
+        Look lock: any other brightness than the manual look, which then follows it.
+        Never for a light that is off or unavailable (it reports no brightness, stored as 0) or a
+        Z-Wave style light. """
+
+        if not self.take_manual_control or self._zwave_value or self.brightness <= 0:
+            return False
+        if not self.automation_set:
+            return False
+        if self.manual_override and self._lock_kind == 'look':
+            known = self._manual_look.get('brightness') if self._manual_look else None
+            if known is not None:
+                return abs(self.brightness - known) > 1
+        commanded = self.current_light_data.get('brightness')
+        return commanded is not None and abs(self.brightness - commanded) > _MANUAL_BRIGHTNESS_THRESHOLD
+
+    def _held_by_hand(self) -> bool:
+        """ Before a dim step is sent: True when the light shows a brightness set by hand. The step is
+        then not sent, and the change becomes a manual override when it is still there after
+        settle_time. (A verify resend only happens for a command the light never followed, so there is
+        no brightness set by hand to protect there.) """
+
+        if not self.take_manual_control or not self._brightness_by_hand():
+            return False
+        self._look_candidate_start()
+        return True
+
+    def _look_candidate_start(self) -> None:
+        """ The light shows a brightness set by hand. It only counts when it is still there after
+        settle_time (a dimmer wobbles, a bulb reports values on its way) and Lightwand has sent nothing
+        in between. The same value again keeps the running wait. """
+
+        candidate = self._look_candidate
+        if candidate is not None:
+            if (
+                candidate['brightness'] == self.brightness and candidate['serial'] == self._cmd_serial
+                and self.ADapi.timer_running(candidate['timer'])
+            ):
+                return
+            cancel_timer_handler(ADapi = self.ADapi, handler = candidate['timer'])
+        self._look_candidate = {'brightness': self.brightness, 'serial': self._cmd_serial, 'timer': None}
+        if self.settle_time <= 0:
+            self._look_candidate_settled()
+            return
+        self._look_candidate['timer'] = self.ADapi.run_in(self._look_candidate_settled, self.settle_time)
+
+    def _look_candidate_settled(self, **kwargs) -> None:
+        """ settle_time after a brightness set by hand was seen: a manual override when the light still
+        shows it, is on, and no command was sent since. """
+
+        candidate = self._look_candidate
+        self._look_candidate = None
+        if (
+            candidate is None or candidate['serial'] != self._cmd_serial
+            or candidate['brightness'] != self.brightness or self.is_on is False
+        ):
+            return
+        if self.manual_override and self._lock_kind != 'look':
+            return      # everything is locked: there is no look to keep
+        if not self._brightness_by_hand() or self._by_hand_ignored():
+            return
+        self._look_by_hand(dict(self._manual_look or {}, brightness = self.brightness))
+        self.ADapi.log(f"Manual Override detected for {self.lights[0]} with new brightness {self.brightness}", level = 'INFO')
+
+    def _look_by_hand(self, manual_look: dict) -> None:
+        """ The look of the light was changed by hand: the look is locked (a lock on everything stays as
+        it is) and *manual_look* is what motion sends when it turns the light on again. """
+
+        self._manual_look = manual_look
+        if not self.manual_override:
+            self.manual_override = True
+            self._lock_kind = 'look'
+
+    def _look_settled_by_hand(self, previous: dict, look: dict, shown: dict, commanded_since: bool) -> None:
+        """ take_manual_control: the light has shown *look* for settle_time, *previous* is the settled look
+        before it. A colour or effect was set by hand when it differs from the previous settled look and
+        Lightwand's own command does not explain it: no command was sent since the previous look
+        (*commanded_since*), and the light does not show what the last command asked for (*shown*, within
+        _LOOK_TOLERANCE). A value the light only repeats, like the last effect Zigbee2MQTT set, is not a
+        change. Brightness has its own rule (_brightness_by_hand).
+        The manual look gets the brightness of the look plus the colour / effect keys set by hand. """
+
+        changed = {
+            key for key in (set(previous) | set(look)) - {'brightness'}
+            if not _look_value_equal(key, previous.get(key), look.get(key))
+        }
+        if not changed:
+            return
+        explained = {'colour', 'effect'} if commanded_since else _command_shows(self.current_light_data, shown)
+        by_hand = {key for key in changed if ('effect' if key == 'effect' else 'colour') not in explained}
+        if 'look_compare' not in self._warned_once:
+            # Once per light: what a look check looks like, to tune _LOOK_TOLERANCE from a live log
+            self._warned_once.add('look_compare')
+            self.ADapi.log(
+                f"Look of {self.lights[0]} compared. Previous: {previous}. Now: {look}. "
+                f"Last command{' (sent since the previous look)' if commanded_since else ''}: {self.current_light_data}. "
+                f"Changed: {sorted(changed)}. By hand: {sorted(by_hand)}",
+                level = 'DEBUG'
+            )
+        if not by_hand or self.is_on is False or self._al_controls:
+            return
+        if self.manual_override and self._lock_kind != 'look':
+            return      # everything is locked: there is no look to keep
+        if self._by_hand_ignored():
+            return
+        manual_look = _look_apply(self._manual_look or {}, look, by_hand)
+        if 'brightness' in look:
+            manual_look['brightness'] = look['brightness']
+        self._look_by_hand(manual_look)
+        self.ADapi.log(
+            f"Manual Override detected for {self.lights[0]}: look changed by hand {sorted(k for k in by_hand if k in look) or sorted(by_hand)}",
+            level = 'INFO'
+        )
+
+    def _on_off_by_hand(self, on: bool) -> None:
+        """ The light went on / off without a command. Against what the automation wants it is a change by
+        hand, back to what the automation wants ends a manual override. Home Assistant lights are only
+        reported after settle_time (the listener's duration); MQTT lights wait for it here. """
+
+        if on != self.is_turned_on_by_automation:
+            if not (self.take_manual_control or (self._hold_off_by_hand and not on)):
+                return
+        elif not self.manual_override or self._lock_kind == 'look':
+            return
+        if self._on_off_is_settled or self.settle_time <= 0:
+            self._on_off_settled(on)
+            return
+        candidate = self._onoff_candidate
+        if candidate is not None:
+            if (
+                candidate['on'] == on and candidate['serial'] == self._cmd_serial
+                and self.ADapi.timer_running(candidate['timer'])
+            ):
+                return
+            cancel_timer_handler(ADapi = self.ADapi, handler = candidate['timer'])
+        self._onoff_candidate = {
+            'on': on,
+            'serial': self._cmd_serial,
+            'timer': self.ADapi.run_in(self._on_off_candidate_settled, self.settle_time),
+        }
+
+    def _on_off_candidate_settled(self, **kwargs) -> None:
+        """ settle_time after an MQTT light went on / off without a command: it counts when the light is
+        still in that state and no command was sent since. """
+
+        candidate = self._onoff_candidate
+        self._onoff_candidate = None
+        if candidate is None or candidate['serial'] != self._cmd_serial or self.is_on is not candidate['on']:
+            return
+        self._on_off_settled(candidate['on'])
+
+    def _on_off_settled(self, on: bool) -> None:
+        """ The light is on / off (stable for settle_time) without a command.
+        Against the automation: manual override, everything is locked (also a light whose look was
+        locked). With take_manual_control in both directions, in a bedroom without it only for a light
+        turned off. Never on an active 'adjust' entry or while the active state is 'manual'.
+        Back to what the automation wants: ends a manual override that was set by turning it on / off.
+        A look that was locked before that stays locked. """
+
+        if self.is_turned_on_by_automation is None:
+            return
+        turned = f"turned {'on' if on else 'off'} by hand"
+        if on != self.is_turned_on_by_automation:
+            if (self.manual_override and self._lock_kind != 'look') or self.adjust_active:
+                return
+            if not (self.take_manual_control or (self._hold_off_by_hand and not on)):
+                return
+            if self._by_hand_ignored():
+                return
+            self.manual_override = True
+            self._lock_kind = 'full'
+            self.ADapi.log(f"Manual Override detected for {self.lights[0]}: {turned}", level = 'INFO')
+        elif self.manual_override and self._lock_kind != 'look':
+            if self._manual_look:
+                # The look that was set by hand before the light was turned off / on stays locked
+                self._lock_kind = 'look'
+                self.ADapi.log(f"{self.lights[0]} {turned}: the look set by hand stays locked", level = 'DEBUG')
+            else:
+                self._end_manual_override(turned)
 
     def _correct_brightness_value(self, oldBrightness: int, newBrightness: int) -> None:
         """ Correct brightness in the internal automation structures."""
 
         if self.dimHandler is not None:
             # ±1 during dim steps is the dimming itself, not the configured value
+            return
+        if self.manual_override:
+            # The light shows what was set by hand, not a configured value
             return
 
         if self.automations:
@@ -1775,24 +2202,13 @@ class Light:
                 self.automation_set = True
             return
 
-        # New is on
+        # New is on, was off
         if self.is_on:
-            # Was off and not auto turned on
-            if not old_on_status and self.is_turned_on_by_automation is False:
-                if self.take_manual_control:
-                    self.manual_override = True
-            # Was off and turned on automatically
-            elif not old_on_status and self.is_turned_on_by_automation and self.manual_override:
-                self.manual_override = False
-        # New is off
-        elif not self.is_on:
-            # Was on and automations wants it on:
-            if old_on_status and self.is_turned_on_by_automation:
-                if self.take_manual_control:
-                    self.manual_override = True
-            # Was on and turned off automatically
-            elif old_on_status and self.is_turned_on_by_automation is False and self.manual_override:
-                self.manual_override = False
+            if not old_on_status:
+                self._on_off_by_hand(True)
+        # New is off, was on
+        elif old_on_status:
+            self._on_off_by_hand(False)
 
     def turn_on_lights(self, light_data: dict = None, force: bool = False) -> None:
         """ Turns all lights in ``self.lights`` on with the supplied *light_data*. """
@@ -1806,6 +2222,7 @@ class Light:
             self.current_light_data = copy.deepcopy(light_data)
             self.is_turned_on_by_automation = True
             self.automation_set = False
+            self._cmd_serial += 1
             self.transition_time = light_data.get('transition', 0)
 
             if self.random_turn_on_delay == 0:
@@ -1840,6 +2257,7 @@ class Light:
         self._cancel_pending_commands()
         self.is_turned_on_by_automation = True
         self.automation_set = False
+        self._cmd_serial += 1
         self.adjust_active = False
         if self.has_adaptive_state:
             self.setAdaptiveLightingOff()
@@ -1866,8 +2284,9 @@ class Light:
         # The last command was an on: the light may be on although is_on (confirmed state, settles
         # for settle_time) still says off, so the off must be sent.
         on_command_pending = self.is_turned_on_by_automation is True
-        self.is_turned_on_by_automation = False    
+        self.is_turned_on_by_automation = False
         self.automation_set = False
+        self._cmd_serial += 1
         self.adjust_active = False
         if self.is_on is not False or on_command_pending:
             self._cancel_pending_commands()
@@ -1985,6 +2404,9 @@ class Light:
 class MQTTLight(Light):
     """ Child class for lights to control lights directly over MQTT """
 
+    # Every message sets the on / off state at once: a change by hand waits for settle_time
+    _on_off_is_settled: bool = False
+
     def __init__(self, api, config: LightConfig, weather, mqtt_plugin):
 
         self.mqtt = mqtt_plugin
@@ -2000,6 +2422,7 @@ class MQTTLight(Light):
             )
 
         super().__init__(api, config, weather)
+        self._zwave_value = _is_zwave_topic(self.lights[0])
 
     def light_event_MQTT(self, event_name, data, **kwargs) -> None:
         """ Listens to updates to MQTT lights. """
@@ -2010,10 +2433,15 @@ class MQTTLight(Light):
             return
         if not isinstance(lux_data, dict):
             return
+        if self.take_manual_control or self._hold_off_by_hand:
+            # Changes by hand are read from the first light of the list only, as for Home Assistant lights
+            topic = data.get('topic') if isinstance(data, dict) else None
+            if topic is not None and topic != self.lights[0]:
+                return
 
-        if 'remember' in self._once_states.values():
+        if self._has_remember or self._watch_by_hand:
             if lux_data.get('state') == 'ON':
-                self._remember_look(_remember_from_mqtt(lux_data))
+                self._remember_look(_remember_from_mqtt(lux_data), lux_data)
             elif lux_data.get('state') == 'OFF':
                 self._remember_drop_pending()
 
@@ -2030,6 +2458,16 @@ class MQTTLight(Light):
                 self.is_on = lux_data['state'] == 'ON'
             if self.is_on != old_on_status:
                 self.ADapi.run_in(self._check_if_turned_on_manually, 1, old_on_status = old_on_status)
+            elif (
+                self.take_manual_control and self.brightness == lux_data['brightness']
+                and self._report_serial == self._cmd_serial
+                and self.check_brightness_value_handler is not None
+                and self.ADapi.timer_running(self.check_brightness_value_handler)
+            ):
+                # The same state again with no command in between (Zigbee2MQTT also reports link quality
+                # and the like): the running check is kept, so a device that reports often cannot postpone it
+                return
+            self._report_serial = self._cmd_serial
             self.brightness = lux_data['brightness']
             cancel_timer_handler(ADapi = self.ADapi, handler = self.check_brightness_value_handler)
             self.check_brightness_value_handler = self.ADapi.run_in(self._check_brightness_value, self.transition_time + 2)
@@ -2077,6 +2515,7 @@ class MQTTLight(Light):
             self.current_light_data = copy.deepcopy(light_data)
             self.is_turned_on_by_automation = True
             self.automation_set = False
+            self._cmd_serial += 1
             self.transition_time = light_data.get('transition', 0)
 
             for light in self.lights:
@@ -2118,6 +2557,7 @@ class MQTTLight(Light):
         self._cancel_pending_commands()
         self.is_turned_on_by_automation = True
         self.automation_set = False
+        self._cmd_serial += 1
         self.adjust_active = False
         if self.has_adaptive_state:
             self.setAdaptiveLightingOff()
@@ -2263,6 +2703,12 @@ class ToggleLight(Light):
         else:
             self.turn_off_lights()
 
+    def _by_hand_ignored(self) -> bool:
+        """ ToggleLights are not part of the strict manual control (the room turns take_manual_control
+        off for them): their toggle timers do not hold a change by hand back. """
+
+        return False
+
     def toggle_light(self, kwargs) -> None:
         """ Toggles light on/off.  """
 
@@ -2323,6 +2769,13 @@ class SequencedSendMixin:
             )
 
     def _send_next_step(self, **kwargs) -> None:
+        if self.is_turned_on_by_automation is True and (not self.manual_override or self._lock_kind == 'look'):
+            # A step is a command of its own: what the light reports next is its answer
+            self._cmd_serial += 1
+            if self.manual_override:
+                # Look lock: a step of the manual look that motion sent
+                super()._send(kwargs['light'], kwargs['light_data'])
+                return
         if self.manual_override or self.is_turned_on_by_automation is not True:
             return
         super()._send(kwargs['light'], kwargs['light_data'])

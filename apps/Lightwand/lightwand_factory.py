@@ -31,6 +31,7 @@ def resolve_light_config(spec: LightSpec, room: RoomOptions) -> LightConfig:
         adaptive_switch = spec.adaptive_switch or room.adaptive_switch,
         adaptive_sleep_mode = spec.adaptive_sleep_mode or room.adaptive_sleep_mode,
         settle_time = getattr(spec, 'settle_time', 15),
+        hold_off_by_hand = room.hold_off_by_hand,
     )
     if getattr(spec, 'toggle', None):
         config.toggle = spec.toggle
