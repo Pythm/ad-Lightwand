@@ -357,11 +357,11 @@ def rgb_to_hs(r: float, g: float, b: float) -> Tuple[float, float]:
 
 def kelvin_to_xy(kelvin: float) -> Tuple[float, float]:
     """ Where a colour temperature lies on the blackbody curve, as CIE xy.
-    Cubic approximation of Kim et al. (US patent 7024034, the one in the Wikipedia article 'Planckian
-    locus'), for 1667 K to 25000 K.
-    VERIFY: the coefficients were written from memory, the reference could not be opened when this was
-    built. They are tested against published points: 2700 K (0.460, 0.411), 2856 K = CIE illuminant A
-    (0.4476, 0.4074) and 6500 K (0.3135, 0.3237). """
+    Cubic approximation of Kang, Moon, Hong, Lee, Cho and Kim (2002), the one in the Wikipedia article
+    'Planckian locus', for 1667 K to 25000 K. The coefficients match the colour-science reference
+    implementation (colour.temperature.CCT_to_xy_Kang2002, which cites the paper): 6504.389 K gives
+    (0.313426, 0.323596) in both. Wikipedia prints the second x coefficient as 0.2343580e6 instead of
+    0.2343589e6; the difference is below 1e-6 in x. """
 
     t = max(1667.0, min(25000.0, float(kelvin)))
     if t <= 4000:

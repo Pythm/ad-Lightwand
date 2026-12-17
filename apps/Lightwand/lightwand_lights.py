@@ -291,6 +291,11 @@ def _look_between(key: str, value, a, b) -> bool:
 # between the colour temperature before the tick and the one it sent. A light without white LEDs shows a
 # colour temperature as a colour; where exactly is up to the lamp and the integration.
 _CURVE_BLACKBODY_TOLERANCE = 0.03
+# Capability gate. What 'supported_color_modes' of a Home Assistant light must hold before the curve sends
+# it a colour temperature (Home Assistant turns one into a colour for a light without white LEDs) or the
+# colour of a glide.
+_HA_COLOUR_MODES = frozenset(('hs', 'xy', 'rgb', 'rgbw', 'rgbww'))
+_HA_COLOUR_TEMP_MODES = _HA_COLOUR_MODES | {'color_temp'}
 # A mode or motionlights with one of these states has no look of its own: what it does not write comes
 # from the curve when the entry it builds on is 'circadian' (as 'offset' builds on that entry).
 _CURVE_INHERIT_STATES = ('none', 'lux_controlled')
@@ -402,6 +407,8 @@ class Light:
         self._curve_tick_handler = None
         self._curve_extra_handler = None                        # an early tick on a steep part of the curve
         self._curve_only: Optional[str] = None                  # during a tick: the one attribute group that changed
+        self._curve_colour_modes: Optional[frozenset] = None    # Home Assistant: supported_color_modes. None: not known
+        self._curve_reported: Set[str] = set()                  # Zigbee2MQTT: 'color_temp' / 'color' the light has reported
         self._curve_last_tick: Optional[dict] = None            # the last tick that was sent: until when its transition
                                                                 # runs, the colour before it and the colour it sent
 
@@ -1793,6 +1800,9 @@ class Light:
                             "in that entry and in the next one. It is not used."
                         )
 
+        if self.lights[0].startswith('light.'):
+            self._curve_read_colour_modes()
+
         self._curve_day_update()
         if self._curve.interval > 0:
             # One tick per light. The start is spread by the name, so the lights of a house do not tick together
@@ -1805,6 +1815,39 @@ class Light:
 
     def _curve_now(self) -> datetime:
         return self.ADapi.datetime().replace(tzinfo = None)
+
+    def _curve_read_colour_modes(self) -> None:
+        """ Home Assistant light: what colour modes it has. Read when the light is built, and once more with
+        a state report when the light did not have the attribute then (unavailable at start-up). """
+
+        try:
+            modes = self.ADapi.get_state(self.lights[0], attribute = 'supported_color_modes', namespace = self.HASS_namespace)
+        except Exception:
+            modes = None
+        if isinstance(modes, (list, tuple, set, frozenset)) and modes:
+            self._curve_colour_modes = frozenset(str(mode).split('.')[-1].lower() for mode in modes)
+
+    def _curve_allows(self, key: str) -> bool:
+        """ Capability gate for what the circadian curve generates (light_data the user wrote is never
+        gated). Home Assistant: a 'light.' entity is dimmable; a colour temperature or a colour is only sent
+        to a light whose supported_color_modes can show it. Not known: it is sent, as before. """
+
+        if key in ('brightness', 'value') or not self.dimmable_light:
+            return self.dimmable_light      # a switch entity gets nothing from the curve
+        modes = self._curve_colour_modes
+        if modes is None:
+            return True
+        if key in ('color_temp_kelvin', 'kelvin', 'color_temp'):
+            return bool(modes & _HA_COLOUR_TEMP_MODES)
+        return bool(modes & _HA_COLOUR_MODES)
+
+    def _curve_catch_up(self) -> None:
+        """ The light has shown it can do more than was known when its last curve command was made: a tick
+        gives it the rest of the look now. """
+
+        if self._curve_recipe is not None:
+            self._cancel_timer(self._curve_extra_handler)
+            self._curve_extra_handler = self.ADapi.run_in(self._curve_tick, 1)
 
     def _curve_day_update(self) -> None:
         """ Today's sun times and start of the wind-down. Read once per day: at start-up and at 00:01.
@@ -1918,8 +1961,10 @@ class Light:
             share = (seconds - start) / (end - start) if end > start else 0.0
             # At the stop itself the value is sent as written
             brightness = low if share <= 0 else lightwand_curve.round_half_up(lightwand_curve.glide_number(low, high, share))
+            if not self._curve_allows(key):
+                brightness = low        # not known to be dimmable: the stop as written
             if recipe.floor is not None:
-                brightness = max(recipe.floor, brightness)
+                brightness = recipe.floor if not self._curve_allows(key) else max(recipe.floor, brightness)
             values[key] = brightness
         elif recipe.brightness_key is not None:
             brightness = max(1, min(254, lightwand_curve.round_half_up(
@@ -1930,14 +1975,19 @@ class Light:
                 brightness = max(1, lightwand_curve.round_half_up(brightness * 99 / 254))
             if recipe.floor is not None:
                 brightness = max(recipe.floor, brightness)
-            values[recipe.brightness_key] = brightness
+            if self._curve_allows(recipe.brightness_key):
+                values[recipe.brightness_key] = brightness
+            elif recipe.floor is not None:
+                values[recipe.brightness_key] = recipe.floor      # the motion value as written
 
         if recipe.colour_glide is not None:
             start, end, first, second, hue = recipe.colour_glide
             share = (seconds - start) / (end - start) if end > start else 0.0
             key, value = lightwand_curve.glide_colour(first, second, share, hue)
+            if share > 0 and not self._curve_allows(key):
+                key, value = first.key, first.raw       # the light has not shown it can: the stop as written
             values[key] = copy.deepcopy(value)
-        elif recipe.colour_key is not None:
+        elif recipe.colour_key is not None and self._curve_allows(recipe.colour_key):
             mired, kelvin = lightwand_curve.colour_temp_at(cfg, day, seconds, anchor)
             values[recipe.colour_key] = mired if recipe.colour_key == 'color_temp' else kelvin
 
@@ -2094,7 +2144,12 @@ class Light:
             payload.pop(colour_glide[2].key, None)
             payload.pop(colour_glide[3].key, None)
         payload.update(values)
-        if not self._zwave_value:
+        # No transition when the capability gate left nothing of the curve in the command: a plain on, or
+        # the command's own light_data as written
+        gated = not from_stop and payload == (written or {}) and not all(
+            self._curve_allows(key) for key in (brightness_key, colour_key) if key is not None
+        )
+        if payload and not gated and not self._zwave_value:
             if join:
                 payload['transition'] = cfg.join_transition
             elif 'transition' not in payload and cfg.transition > 0:
@@ -2691,8 +2746,65 @@ class Light:
             return      # everything is locked: there is no look to keep
         if not self._brightness_by_hand() or self._by_hand_ignored():
             return
+        if self._look_back_at_automation(self.brightness):
+            return      # dimmed back to what the automation gives: the look lock has ended
         self._look_by_hand(dict(self._manual_look or {}, brightness = self.brightness))
         self.ADapi.log(f"Manual Override detected for {self.lights[0]} with new brightness {self.brightness}", level = 'INFO')
+
+    def _automation_target_now(self) -> Optional[Target]:
+        """ What the automation would do with the light now if it was not locked: the 'on' Target for the
+        mode of the room and for motion as they are. None when it would not turn the light on with
+        light_data. Changes nothing. """
+
+        mode = self._requested_mode if self._requested_mode is not None else self.lightmode
+        target = None
+        if self.motion:
+            target = self._resolve_motion_target(mode, True)
+            if target.action == 'reenter_mode':
+                mode, target = target.reenter_lightmode, None
+            elif target.action == 'none' and target.error is None:
+                target = None       # motion does not steer the light: its mode does
+        if target is None:
+            target = self._resolve_mode_target(mode, True)
+        if target.error is not None or target.action != 'on' or not target.light_data:
+            return None
+        return target
+
+    def _look_back_at_automation(self, brightness) -> bool:
+        """ Look lock: the light has settled at *brightness*. When that is within the threshold of the
+        brightness the automation would send now, and every colour / effect that was set by hand is back
+        at what the automation would send for it (within _LOOK_TOLERANCE; what the automation does not
+        write is not compared), the light is back at the automation's look: the look lock ends. No command
+        is sent for it; the automation goes on from its next event or tick. Returns True when it ended.
+        Never for a lock on everything, or a light that is off. """
+
+        if not self.manual_override or self._lock_kind != 'look' or self.is_on is False:
+            return False
+        try:
+            brightness = int(brightness)
+        except (TypeError, ValueError):
+            return False
+        if brightness <= 0:
+            return False
+        target = self._automation_target_now()
+        if target is None:
+            return False
+        wanted = target.light_data.get('brightness')
+        if wanted is None or abs(brightness - wanted) > _MANUAL_BRIGHTNESS_THRESHOLD:
+            return False
+        shown = self._remember_last_look or {}
+        for key, value in (self._manual_look or {}).items():
+            if key == 'brightness' or key not in target.light_data:
+                continue
+            # The colour as the light last showed it, else as it was set by hand
+            if not _look_value_equal(key, shown.get(key, value), target.light_data[key]):
+                return False
+        self._end_manual_override("back at the automation's look")
+        # The light shows this look, within the tolerances: what it reports next is not a change by hand
+        self.current_light_data = copy.deepcopy(target.light_data)
+        if self._curve is not None:
+            self._curve_store(target.curve)
+        return True
 
     def _look_by_hand(self, manual_look: dict) -> None:
         """ The look of the light was changed by hand: the look is locked (a lock on everything stays as
@@ -2809,9 +2921,11 @@ class Light:
             self.ADapi.log(f"Manual Override detected for {self.lights[0]}: {turned}", level = 'INFO')
         elif self.manual_override and self._lock_kind != 'look':
             if self._manual_look:
-                # The look that was set by hand before the light was turned off / on stays locked
+                # The look that was set by hand before the light was turned off / on stays locked,
+                # unless the light came on at the look the automation gives
                 self._lock_kind = 'look'
-                self.ADapi.log(f"{self.lights[0]} {turned}: the look set by hand stays locked", level = 'DEBUG')
+                if not (on and self._look_back_at_automation(self.brightness)):
+                    self.ADapi.log(f"{self.lights[0]} {turned}: the look set by hand stays locked", level = 'DEBUG')
             else:
                 self._end_manual_override(turned)
 
@@ -2900,6 +3014,13 @@ class Light:
 
     def update_isOn_lights(self, entity, attribute, old, new, kwargs) -> None:
         """ Updates isON state for light for checks and persistent storage when restarting Home Assistant. """
+
+        if (
+            self._curve is not None and self._curve_colour_modes is None
+            and new not in ('unavailable', 'unknown') and self.lights[0].startswith('light.')
+        ):
+            # Circadian curve: the colour modes were not there when the light was built
+            self._curve_read_colour_modes()
 
         if old in ('unavailable', 'unknown') or new in ('unavailable', 'unknown'):
             return
@@ -3162,6 +3283,34 @@ class MQTTLight(Light):
         super().__init__(api, config, weather)
         self._zwave_value = _is_zwave_topic(self.lights[0])
 
+    def _curve_allows(self, key: str) -> bool:
+        """ Capability gate for what the circadian curve generates. A Zigbee2MQTT light gets 'brightness',
+        'color_temp' and 'color' from the curve only after it has reported them: an on / off plug in a light
+        list never does, and gets a plain ON. A Z-Wave dimmer topic takes its value. """
+
+        if key == 'value':
+            return 'switch_multilevel' in self.lights[0]
+        if key == 'brightness':
+            return self.dimmable_light
+        if key in ('color_temp', 'color'):
+            return key in self._curve_reported
+        return True
+
+    def _curve_note_report(self, payload: dict) -> None:
+        """ Circadian curve: what the light shows it can do with this state payload. The first time it shows
+        something new, a light that is on by the curve gets the rest of its look. """
+
+        found = set()
+        color_mode = payload.get('color_mode')
+        if payload.get('color_temp') is not None or color_mode == 'color_temp':
+            found.add('color_temp')
+        if payload.get('color') is not None or color_mode in ('xy', 'hs'):
+            found.add('color')
+        new = bool(found - self._curve_reported) or ('brightness' in payload and not self.dimmable_light)
+        self._curve_reported |= found
+        if new:
+            self._curve_catch_up()
+
     def light_event_MQTT(self, event_name, data, **kwargs) -> None:
         """ Listens to updates to MQTT lights. """
 
@@ -3171,6 +3320,8 @@ class MQTTLight(Light):
             return
         if not isinstance(lux_data, dict):
             return
+        if self._curve is not None:
+            self._curve_note_report(lux_data)
         if self.take_manual_control or self._hold_off_by_hand:
             # Changes by hand are read from the first light of the list only, as for Home Assistant lights
             topic = data.get('topic') if isinstance(data, dict) else None
