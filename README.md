@@ -2,7 +2,7 @@
 **An [AppDaemon](https://github.com/AppDaemon/appdaemon) app for advanced lighting control via Home Assistant or MQTT**  
 Automate your lights based on time of day, use Mode Change events or environmental conditions like lux levels, rain, and sensors like motion, presence and media players.  
 
-> 🤖 **Set up with an AI assistant:** the [LLM guide](https://github.com/Pythm/Pythm_AppdaemonApps/blob/master/LLM_GUIDE.md) helps an AI assistant find your own entity ids in Home Assistant and write the configuration.
+> 🤖 **Set up with an AI assistant:** the [LLM guide](https://github.com/Pythm/Pythm_AppdaemonApps/blob/master/LLM_GUIDE.md) helps an AI assistant find your own entity ids in Home Assistant and write the configuration. Notes for the assistant about this app: [LLM.md](LLM.md).
 
 ![AI-Generated Illustration](/_d4d6a73c-b264-4fa6-b431-6d403c01c1f5.jpg)  
 
@@ -61,7 +61,7 @@ Use Home Assistant switches/lights. Example:
 ```yaml
 Lights:
   - lights:
-    - light.kitchen
+    - light.living_room_ceiling
 ```
 
 #### ✅ `MQTTLights` (Direct MQTT Control)  
@@ -312,6 +312,20 @@ Nothing has to change in your YAML. What you will notice:
 - A rain or outdoor lux value that is not a number (`unavailable`, `unknown`) keeps the previous value.  
 - New states `set_once` and `remember` for timed entries in `automations` and `motionlights` (see Setting `state`).  
 
+#### Upgrading to Lightwand 2.6.0
+Nothing has to change in your YAML. What you will notice:  
+- New: circadian lighting (see Circadian lighting below). Nothing changes in a room without a `circadian:` block or a `state: circadian`.  
+- `take_manual_control` (also on by default for `roomtype: kitchen` and `livingroom`) is stricter. See Manual Changes to Lights below.  
+  - A brightness, colour or effect set by hand is kept. The light still turns off when motion ends, and comes back with that look at the next motion. Before, the light stayed on until a new mode.  
+  - A light turned off by hand stays off, also at the next motion.  
+  - A media player, the `presence` mode and the same mode sent again no longer end the lock.  
+  - The lock ends by itself when the light is back at the look the automation would give it now.  
+  - Colour and effect changes by hand are now detected. Anything else that changes the colour of such a light (Adaptive Lighting on its own, a scene, another app) counts as by hand.  
+  - A change counts after `settle_time`, also for MQTT lights. A dimmer that wobbles, or a bulb that reports values on its way, no longer locks the light.  
+- Bedrooms (`roomtype: bedroom`), also without `take_manual_control`: a light turned off by hand now stays off until a new mode, `reset`, or you turn it on. Anything that turns the light off counts, also another app.  
+- `state: adjust` lights get their level every time they are turned on by hand.  
+- Fixed: fire and wash no longer lock a Z-Wave `value` light. A media player with failing lux no longer turns a locked light off. New INFO lines when a lock starts and ends.  
+
 ## 📈 Configuring Light Behavior
 
 ### 🔁 Setting `light_data`
@@ -330,6 +344,7 @@ Nothing has to change in your YAML. What you will notice:
 Lightwand can be used together with the [Adaptive Lighting custom component for Home Assistant](https://github.com/basnijholt/adaptive-lighting) to automatically adjust the minimum and maximum brightness in modes, in addition to turning lights on and off. However, Lightwand does not know what brightness level Adaptive Lighting will set, so when combined with motion the light may dim instead of brighten when motion is detected.
 
 - To use **Adaptive Lighting** in automations, motionlights, or modes, define `state: adaptive`. [Check out the wiki for Adaptive Lighting setup](https://github.com/Pythm/ad-Lightwand/wiki/Combining-Lightwand-with-Adaptive-Lighting-Custom-Component).
+- Lightwand 2.6.0 and later can make a curve for brightness and colour temperature itself, without Adaptive Lighting. See Circadian lighting below.
 
 ---
 
@@ -347,6 +362,7 @@ Lightwand can be used together with the [Adaptive Lighting custom component for 
 - **`lux_controlled`**: The light will be on if **lux levels are below the defined `lux_constraint`**.
 - **`set_once`**: Sends the `light_data` the first time the entry turns the light on each day. After that the light is only turned on, so it comes back the way someone last set it (effect, colour, brightness). A light that is already on is left as it is. The full `light_data` is sent again the next day, and when another entry or a mode has sent its own `light_data` in between (for example a party mode), so returning to the entry restores its look. Modes that do not turn the light on (`automagical`, `away`, `off` ...) do not count. `dimrate` is not used with this state.
 - **`remember`**: Works like `set_once`, but sends what the light last showed while the entry was active, instead of the `light_data`. Lightwand stores what changed: brightness on its own, a new effect replaces the colour, and a colour or gradient change drops the effect. Until something is stored, the `light_data` is sent. Changes are only stored while the light is on and the entry steers it (not in another mode, not in `night`, `fire` or `wash`). A change is stored once the light has reported the same look for `settle_time` (default 15 seconds), so the values a light reports while it fades in are not stored; a light turned off before that keeps nothing of the change. The stored data is kept over days and restarts (see Persistent Storage).
+- **`circadian`**: Brightness and colour temperature come from the circadian curve. An entry that writes a brightness or a colour is a stop of the curve. See Circadian lighting below.
 
 > [!NOTE]
 > `set_once` and `remember` only work in entries with a `time`. Without a time it is a static setting and is treated as `turn_on`. They are not supported for `ToggleLights`.
@@ -378,6 +394,199 @@ Lightwand can be used together with the [Adaptive Lighting custom component for 
 
 > [!TIP]
 > To enable lux control in a mode, include `state: lux_controlled`.
+
+---
+
+### 🌅 Circadian lighting
+Lightwand 2.6.0 and later can make the curve itself: brightness follows your day, colour temperature follows the sun. It does not need Adaptive Lighting.
+
+- **Brightness** rises when the room leaves night, stays at the day level, and winds down to the end level at `dimmed_by`.
+- **Colour temperature** is coolest at solar noon and warm at sunrise, at sunset and after sunset. Mornings start cooler than evenings end (`morning_cool`).
+
+> [!IMPORTANT]
+> **A night mode is required.** The day of the curve starts when the room leaves a night mode. A room that never goes to night starts its day at the end of `wake_window`.
+
+#### What follows the curve
+
+| Light in YAML | Result |
+|---|---|
+| Room has a `circadian:` block, light has neither `automations` nor `motionlights` | Follows the curve |
+| Light has `motionlights` (also an empty `motionlights:`) and no `automations` | As before: off without motion. Write `state: circadian` in the motion entry to get the curve during motion |
+| Light has its own `automations` | The curve only in entries with `state: circadian` |
+| `switch.` entity, `ToggleLights`, Z-Wave binary switch topic | Never by itself |
+| `circadian: false` on the light | Never by itself |
+| Room without a block | `state: circadian` still works, with the defaults and the light's own block |
+
+A plug in a light list looks like a bulb to Lightwand. In a room with a `circadian:` block, give it `circadian: false`.
+
+A mode or `motionlights` with no state of its own (or `state: lux_controlled`) builds on the curve when the entry it builds on is `state: circadian`:
+- `offset` is added to the brightness of the curve.
+- A brightness in `light_data` is sent as written, the colour comes from the curve.
+- A colour in `light_data` is sent as written, the brightness comes from the curve.
+- A brightness written in a motion entry is the lowest it gets: motion never makes the light darker than the curve.
+
+A mode with `state: turn_on` (or any other state) uses its own `light_data` and takes nothing from the curve.
+
+#### What a light can do
+The curve only sends what a light can show.
+
+- Home Assistant lights: brightness always. A colour temperature only when `supported_color_modes` has `color_temp` or a colour mode. A light with only `brightness` / `onoff` gets brightness.
+- Zigbee2MQTT lights: `brightness`, `color_temp` and `color` only after the light has reported them. An on / off plug in a light list never does: it gets a plain ON and no refreshes. A bulb that has reported nothing yet (right after a restart) gets a plain ON first, and the rest of its look as soon as it reports.
+- Z-Wave dimmer topics get the brightness as `value` (0-99), and no colour.
+- `light_data` you write yourself (stops, modes, motion) is always sent as written.
+
+#### Settings
+All keys are optional. The block of the room applies to every light in the room. A `circadian:` block on a light wins over the room's.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `ramp_up` | `'00:30:00'` | Length of the rise from the start level to the day level |
+| `wake_window` | `['04:00:00', '11:00:00']` | Room only. The start of the day always lies inside it |
+| `wind_down` | `'sunset'` | When dimming starts. Clock or sun time, like `'sunset - 00:30:00'` |
+| `wind_down_orLater` | `'19:00:00'` | Dimming never starts earlier than this. Clock or sun time |
+| `wind_down_min` | `'01:00:00'` | Shortest wind-down. Dimming starts at the latest this long before `dimmed_by` |
+| `dimmed_by` | `'22:00:00'` | The light has reached the end level |
+| `brightness_start` | 80 | Level when the day starts (1-254) |
+| `brightness_max` | 254 | Day level (1-254) |
+| `brightness_end` | 50 | Evening level, held through the night (1-254) |
+| `kelvin_warm` | not set | Colour at sunrise, sunset and at night (1000-25000) |
+| `kelvin_cool` | not set | Colour at solar noon (1000-25000) |
+| `morning_cool` | 0.7 | How cool the morning starts, 0-1 of the way from warm to cool. 0 turns it off |
+| `send_color` | true | false: brightness only |
+| `transition` | 2 | Seconds, for turn on, mode change and motion |
+| `join_transition` | 60 | Seconds, when a lit light leaves the `morning` mode for `automagical` |
+| `interval` | 300 | Seconds between refreshes of a lit light. 0: no refreshes |
+| `tick_transition` | 20 | Seconds, transition of a refresh |
+| `max_step` | 10 | Largest brightness step of a refresh (1-10). On a steep part of the curve the refresh comes earlier |
+
+- Both kelvin keys: the colour follows the sun. One kelvin key: that colour temperature all day. None: brightness only.
+- Quote clock times (`'22:00:00'`).
+- A wrong value or an unknown key logs a WARNING, and the key keeps its default (or the room's value).
+- Without a sunrise and a sunset that day (polar night) the colour is warm, with the morning colour from the start of the day until the middle of the day. One WARNING is logged.
+
+#### Example: a room with the block
+```yaml
+your_room_name:
+  module: lightwand
+  class: Room
+  circadian:
+    ramp_up: '00:45:00'
+    dimmed_by: '22:00:00'
+    brightness_start: 60
+    brightness_max: 230
+    brightness_end: 40
+    kelvin_warm: 2200
+    kelvin_cool: 5000
+  Lights:
+    - lights:
+      - light.living_room_ceiling          # follows the curve
+      light_modes:
+        - mode: morning
+          offset: 40                       # curve + 40
+        - mode: movie
+          offset: -40                      # curve - 40
+        - mode: cleaning
+          light_data:
+            brightness: 254                # 254, colour from the curve
+    - lights:
+      - light.living_room_floor_lamp
+      circadian:
+        brightness_max: 180
+      automations:
+        - state: circadian                 # written, because the light also has motionlights
+      motionlights:
+        offset: 50
+      light_modes:
+        - mode: morning                    # its own morning look
+          light_data:
+            brightness: 90
+            color_temp_kelvin: 2400
+            transition: 5
+```
+
+A winter weekday (sunrise 09:00, sunset 15:30). The room leaves night for `morning` at 06:40:
+
+| Time | Ceiling | Floor lamp |
+|---|---|---|
+| 06:40 | 100 at 3623 K | 90 at 2400 K |
+| 07:25 | 254 at 3623 K | 90 at 2400 K |
+| 08:00, `automagical` | 230 at 3623 K over 60 s | 180 at 3623 K over 60 s |
+| 13:00 | 230 at 4673 K | 180 at 4673 K |
+| 20:30 | 135 at 2200 K | 110 at 2200 K |
+| 20:30, mode `movie` | 95 at 2200 K | 110 at 2200 K |
+| 20:30, motion | no motionlights | 160 at 2200 K |
+
+The same settings, winter and summer. The room leaves night at 06:30:
+
+| Time | Winter (sun 09:00-15:30) | Summer (sun 04:00-22:40) |
+|---|---|---|
+| 06:30 | 60 at 3623 K | 60 at 3623 K |
+| 07:00 | 186 at 3623 K | 186 at 3623 K |
+| 12:00 | 230 at 4950 K | 230 at 4878 K |
+| 18:00 | 230 at 2200 K | 230 at 3788 K |
+| 20:00 | 181 at 2200 K | 230 at 3030 K |
+| 21:30 | 54 at 2200 K | 135 at 2532 K |
+| 22:00 | 40 at 2200 K | 40 at 2387 K |
+
+#### Example: colours with stops
+`state: circadian` entries with a colour or a brightness are stops. The light glides from one stop to the next, holds the last one until midnight, and takes what an entry does not write from the curve. Repeat a colour to hold it.
+
+```yaml
+  MQTTLights:
+    - lights:
+      - zigbee2mqtt/hall_ledstrip          # Zigbee2MQTT keys. Brightness from the curve
+      automations:
+        - time: '00:00:00'
+          state: circadian
+          light_data:
+            color: {x: 0.5512, y: 0.3956}  # orange
+        - time: '06:30:00'
+          state: circadian
+          light_data:
+            color: {x: 0.5512, y: 0.3956}  # orange held until 06:30
+        - time: '07:30:00'
+          state: circadian
+          light_data:
+            color: {x: 0.3127, y: 0.3290}  # white
+        - time: '16:00:00'
+          state: circadian
+          light_data:
+            color: {x: 0.5075, y: 0.4102}  # yellow
+        - time: 'sunset + 00:30:00'
+          orLater: '20:00:00'
+          state: circadian
+          light_data:
+            color: {x: 0.5512, y: 0.3956}  # orange, held until midnight
+```
+
+- In `Lights` and `IKEALights` write Home Assistant keys (`color_temp_kelvin`, `xy_color`, `rgb_color`, `hs_color`). In the MQTT lists write Zigbee2MQTT keys (`color_temp` in mired, `color`).
+- Colour temperature glides in mired. xy, RGB and hue / saturation glide through CIE u'v'. A brightness glides in a straight line.
+- `glide: hue` on an entry takes the way round the colour wheel to the next stop. Both stops need a colour (xy, RGB or hue / saturation).
+- `effect`, `gradient`, `gradient_scene`, `rgbw_color`, `rgbww_color`, `white`, `color_name`, `brightness_pct`, `brightness_step` and `brightness_step_pct` are sent as written and do not glide. One WARNING is logged. A light with an effect gets no refreshes.
+- `dimrate` is not used with `state: circadian` (one WARNING).
+- If `orLater` or `fixed` pushes a `state: circadian` entry out of order, it is left out that day, with a WARNING.
+
+#### Start of the day
+The day starts when the room leaves a night mode for any mode except another night mode, `off` or `away`. That can be a mode event, the room's `selector_input`, or a bed that is exited.
+
+- Inside `wake_window`: the lights start at `brightness_start` and rise for `ramp_up`.
+- Before the window: the lights hold the night level until the window opens.
+- No start by the end of the window: the end of the window counts. A room that first leaves night at 11:30 turns on 30 minutes into the rise. The window itself turns nothing on.
+- A light that is already lit keeps its place and never drops back.
+- A light that is lit while the room is in night (`night_motion`, or its own night mode with `state: circadian`) gets the evening level and the warm colour, plus its own `offset`.
+
+`morning` is optional. Give it an `offset` to get more light on the curve, or its own `light_data`. When the room goes from `morning` to `automagical`, a lit light joins the curve over `join_transition`.
+
+#### With ModeManagement
+- Keep `wake_window` wide enough for `morning_start_listen_time` and `execute_morning_at`.
+- Set `dimmed_by` at or before `night_start_listen_time`: the lights should be down before night mode.
+
+#### Refreshes and changes by hand
+A refresh only updates the look of a light that is on by the curve. It never turns a light on or off.
+- With `take_manual_control` a light you changed by hand is locked and gets no refreshes until the lock ends (see Manual Changes to Lights).
+- Without the option, the next refresh that changes the look sends the curve again.
+
+The start of the day is kept over a restart, see Persistent Storage.
 
 ---
 
@@ -427,7 +636,7 @@ Configure `motionlights` to define how lights react to motion detection.
     - sensor: binary_sensor.yourMotionSensor
   Lights:
     - lights:
-      - light.kitchen
+      - light.hall_ceiling
       motionlights:
 ```
 
@@ -548,14 +757,9 @@ Use `offset` to dynamically increase or decrease brightness for dimmable lights 
 #### **Light and Room-Level Options**  
 - `night_motion`: Enables motion detection during `night` mode.  
 - `dim_while_motion`: Enables dimming of lights when motion is detected.
-- `take_manual_control`: Breaks any automations until a new mode or reset is called if a light is manually adjusted.
+- `take_manual_control`: Keeps a light the way you changed it by hand. On by default for `roomtype: kitchen` and `livingroom`. See Manual Changes to Lights below.
 
 These options can be configured either for room or for each individual -lights.
-
-> [!INFO]  
-> When Lightwand detects a manual control it will log **"Manual Override detected for {self.lights[0]} with new brightness {self.brightness}"**. When testing some of my lights bounced a lot and ended up on the wrong brightness when transition was set to high. Check the logs if you experience lights not automating when `take_manual_control` is enabled.
-
-If `take_manual_control` is defined as a option for the room or light (or roomtype is set to living‑room or kitchen) the light will stay in the configuration it was manually adjusted to until a new mode or reset is called. Note that turning on or off a media player is considered a new mode.
 
 #### **Holiday Lights Control**
 Set an `input_boolean` (or similar) as `enable_light_control` for switches/lights you only use for special occations like christmas or during winter time.  
@@ -581,7 +785,7 @@ If the switch is OFF, the app will leave the light untouched, allowing other tas
       options:
         - night_motion
         - take_manual_control
-      enable_light_control: input_boolean.xmas_light_control
+      enable_light_control: input_boolean.holiday_light_control
 ```
 
 > [!TIP]  
@@ -598,10 +802,10 @@ Below is a quick overview of the pre‑configured room types – more advanced o
 | Room type | Default behaviour |
 |-----------|--------------------|
 | **outdoor** | • Motion sensors trigger lighting during *away* and *night* modes.<br>• Excludes the room from the *custom* mode and the *wash* mode. |
-| **bedroom** | • Excludes the room from the *custom* mode and the *wash* mode.<br>• Logic to prevent *automagical* mode or a *reset* when *night* mode is active, unless the mode name includes the room name between 10:00:00 after morning and until 05:00:00 before morning routine starts. Change the times with `night_lock_start` and `night_lock_end` on the room. |
+| **bedroom** | • Excludes the room from the *custom* mode and the *wash* mode.<br>• Logic to prevent *automagical* mode or a *reset* when *night* mode is active, unless the mode name includes the room name between 10:00:00 after morning and until 05:00:00 before morning routine starts. Change the times with `night_lock_start` and `night_lock_end` on the room.<br>• A light turned off by hand stays off until a new mode, `reset`, or you turn it on (see Manual Changes to Lights). |
 | **hallway** | • Motion triggers lighting during *away* mode. |
-| **living‑room** | • Full manual control of the lighting by default when light is manually adjusted. |
-| **kitchen** | • Full manual control of the lighting by default when light is manually adjusted. |
+| **livingroom** | • `take_manual_control` is on by default. |
+| **kitchen** | • `take_manual_control` is on by default. |
 
 ---
 
@@ -639,7 +843,7 @@ You can define the **time delay** (in seconds) after motion detection before the
   MQTT_motion_sensors:
     - sensor: zigbee2mqtt/KITCHEN_sensor
       delay: 60
-      constraints: "self.now_is_between('06:50:00', '23:00:00') and self.get_tracker_state('person.wife') == 'home' or self.get_state('switch.kitch_espresso') == 'on' "
+      constraints: "self.now_is_between('06:50:00', '23:00:00') and self.get_tracker_state('person.wife') == 'home' or self.get_state('switch.coffee_machine') == 'on' "
 ```
 
 > [!TIP]  
@@ -706,7 +910,7 @@ Sorted by **priority** if more than one media player is defined in a room. You c
 You can use **lux sensors** to control or constrain lights. Optionally, you can define `IF` statements that must be met for the light to turn on during `automagical`, `morning`, or `motion` modes, or when automations are triggered. The app inherits the **AppDaemon API** as `self.ADapi`.  
 
 > **Example Use Case**:  
-> I use this on some lights in my living room and kitchen to detect if my wife is **not home**, without setting the room to `away` mode.  
+> Use this on some lights to check if someone is **not home**, without setting the room to `away` mode.  
 
 To define custom conditions, create a `listen_sensors` list for the sensors you use in your statements. The app will update the light when any condition changes.  
 
@@ -746,11 +950,56 @@ To define custom conditions, create a `listen_sensors` list for the sensors you 
 If you've configured all your lights to your liking, the automagical automation should suffice for day-to-day use. However, there are times when you may need to make **manual adjustments**, such as for special events or when the automation doesn't match your needs.  
 
 > [!NOTE]  
-> Manual changes will **persist** until:  
-> - The **motion delay** ends.  
-> - **Lux levels** rise above the `lux_constraint`.  
-> - A **new mode** is activated.  
-> - A **time-based automation** runs.  
+> Without `take_manual_control` a change by hand stays until Lightwand sends the light its next command: motion or the end of motion, a lux or condition change, a timed entry, a new mode. Bedrooms are the exception for a light turned off by hand, see Bedrooms below.  
+
+#### Manual control (`take_manual_control`)
+With `take_manual_control` (room or light option, on by default for `roomtype: kitchen` and `livingroom`) Lightwand leaves a light alone after you change it by hand.
+
+**You change brightness, colour or effect while the light is on:** the look is locked.
+- Motion still turns the light off when it would be off without motion.
+- The next motion turns it on with the look you set, not the configured `light_data`.
+- Lux, conditions, timed entries, `dimrate` and the same mode sent again do nothing.
+- Change it again by hand and the new look is kept.
+
+Example: motion gives brightness 120 and you dim to 40. Motion ends: off. New motion: 40. New mode: 120 again.
+
+**You turn the light on or off by hand:** everything is locked. A light you turned off stays off, also at the next motion. A light you turned on stays on.
+
+**The lock ends when**
+- the room gets a new mode name, or `reset`;
+- the light is back at the automation's look (see below);
+- you turn the light back by hand to what the automation wants. A look you set before that stays locked.
+
+It does not end when the same mode is sent again (also a mode the light does not define), when a media player turns on or off, or with the `presence` mode. A restart clears all locks.
+
+**Never locked**
+- turning on or off by hand a light on a `state: adjust` entry: it gets its level every time you turn it on (a brightness or colour you change while it is on is locked as above);
+- anything while the active state is `manual`;
+- a light that goes unavailable;
+- `ToggleLights`.
+
+A change counts when it is still there after `settle_time` (default 15 seconds). Brightness counts when it is more than 10 from what Lightwand sent, after the light had followed that command.
+
+Lightwand cannot tell a hand from another app. A wake-up light, a scene, or Adaptive Lighting running on its own locks the light too. Put a timed `state: manual` entry over that window.
+
+Log lines (INFO):
+- `Manual Override detected for <light> with new brightness <n>`
+- `Manual Override detected for <light>: turned on by hand` / `turned off by hand`
+- `Manual Override detected for <light>: look changed by hand [<keys>]`
+- `Manual Override ended for <light>: <reason>`, where the reason is `new mode <mode>`, `reset`, `turned on by hand`, `turned off by hand` or `back at the automation's look`
+
+#### Back at the automation's look
+A look lock ends by itself when the light is back where Lightwand would have it: the brightness within 10 of what the automation would send now, and any colour or effect you had changed back as well. It does not matter how it got there: dimmed back by hand, or turned on by hand at that brightness. Lightwand logs `Manual Override ended for <light>: back at the automation's look`, sends nothing for it, and carries on from the next event.
+- It is checked when a brightness change settles and when you turn the light on by hand. A colour changed back on its own ends the lock at the next brightness change.
+- A brightness further away is still yours and is kept.
+- No unlock when the automation would send no brightness, or would have the light off.
+- A light you turned off or on by hand against the automation stays locked as before.
+
+#### Colour and effect
+A colour or effect counts as set by hand when the light has shown it for `settle_time`, it differs from the look before, and Lightwand did not send it. Reported values are compared with a tolerance, because lamps round them. An effect that Zigbee2MQTT only repeats in its payload is not a change. The next motion sends the brightness plus the colour or effect you set.
+
+#### Bedrooms
+In a room with `roomtype: bedroom` a light that Lightwand has on and that you turn off by hand stays off: no motion, timed entry, lux or condition turns it on again. It ends with a new mode, `reset`, or when you turn it on by hand. This works without `take_manual_control`. Without the option, brightness and turning a light on by hand lock nothing in a bedroom.
 
 > [!WARNING]  
 > If you define **multiple lights** in a list, the app will **only listen to the first light** in the list. For example:  
@@ -767,7 +1016,7 @@ If you've configured all your lights to your liking, the automagical automation 
 ---
 
 ### 🔄 Persistent Storage  
-Each lightwand app will write the current light mode on termination to a json file and read it on initialization. The same file keeps the light data stored by `remember` and when `set_once` / `remember` last sent their full `light_data`. Default location for json files is ```pyton {self.AD.config_dir}/persistent/lightwand/ ```. You can overrule this by defining `json_path`.  
+Each lightwand app will write the current light mode on termination to a json file and read it on initialization. The same file keeps the light data stored by `remember` and when `set_once` / `remember` last sent their full `light_data`. Under `circadian` it keeps the start of the day of each light on the circadian curve. That start is only used after a restart on the same day. After a restart a curve light waits for the next event; send `reset` to set it at once. Default location for json files is ```pyton {self.AD.config_dir}/persistent/lightwand/ ```. You can overrule this by defining `json_path`.  
 The file is deliberately only written on termination (restart, reload or stop) and not on every mode change, so a Raspberry Pi with an SD card is not worn out. After a power cut or a killed container the room starts with the mode from the last clean stop. A missing, empty or broken file, or a stored mode that no longer exists, is ignored with a log message and the room starts in `automagical`.
 
 ### 🧱 Namespaces  
@@ -835,7 +1084,7 @@ your_room_name:
   # Motion sensors.
   # Input delay in seconds before light turns back from motion to 'mode' light
   # motion_constraints takes an if statement that must be true for motion to activate. Inherits Appdaemon API to self
-    # Example from my kitchen:
+    # Example:
     # "self.now_is_between('06:50:00', '23:00:00') and self.get_tracker_state('person.yourwife') == 'home' or self.get_state('switch.espresso') == 'on' "
   motion_sensors:
     - motion_sensor: binary_sensor.motion_sensor_home_security_motion_detection
@@ -1017,13 +1266,14 @@ key | optional | type | default | introduced in | description
 `night_lock_end` | True | time | 05:00:00 | v2.4.0 | Bedroom only. End of that period
 `adaptive_switch` | True | string | | v1.3.3 | HA switch to turn on/off Adaptive Lighting
 `adaptive_sleep_mode` | True | string | | v1.3.4 | HA switch to turn on/off Adaptive Lightings sleep mode
+`circadian` | True | dict | | v2.6.0 | Circadian curve settings of the room. Lights without `automations` and `motionlights` follow it. See Circadian lighting
 ### Key definitions to add to motion and presence sensors
 key | optional | type | default | introduced in | description
 -- | -- | -- | -- | -- | --
 `motion_sensor` | True | sensor | | v1.0.0 | Motion sensor
 `delay` | True | int | 0 | v1.0.0 | Input delay in seconds before light turns back from motion to current mode. Presence trackers and bed sensors use the same key and the same default
 `motion_constraints` | True | string | | v1.0.0 | if statement that must be true for motion to activate. Inherits Appdaemon API to self
-`bed_sensor` | True | sensor | | v1.1.6 | This will wait until bed is exited to turn on light in room when night ended
+`bed_sensors` | True | list | | v1.1.6 | Room key. Each entry is a sensor id or a dict with `sensor`, `delay` and `constraints`. The room waits until the bed is exited to leave night
 ### Key definitions to add to Lights
 key | optional | type | default | introduced in | description
 -- | -- | -- | -- | -- | --
@@ -1036,6 +1286,7 @@ key | optional | type | default | introduced in | description
 `conditions` | True | list | | v1.0.0 | Conditions as if statement. Inherits Appdaemon Api as ADapi. First item can be `any` or `all` (default `all`)
 `keep_on_conditions` | True | list | | v2.4.0 | Keeps the light on when met, even if the lux constraint would turn it off. First item can be `any` or `all` (default `any`)
 `settle_time` | True | int | 15 | v2.4.0 | Seconds the on/off state and brightness reported by the light must be stable before Lightwand trusts it. Some dimmers keep changing their value after a new command. Only affects confirmation and manual change detection, never whether a command is sent. `remember` also waits this long before it stores a change
+`circadian` | True | dict or false | | v2.6.0 | Circadian curve settings of this light, over the room's. `false`: the light never follows the room's curve by itself
 `toggle_speed` | True | float | 1 | v1.1.4 | Set time in seconds between each toggle. Supports sub second with 0.x
 ---
 
