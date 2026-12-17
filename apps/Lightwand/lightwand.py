@@ -18,6 +18,7 @@ from lightwand_utils import _parse_mode_and_room, cancel_timer_handler, cancel_l
 from lightwand_builder import _convert_dict_to_light_spec
 from lightwand_factory import make_light
 from lightwand_config import RoomOptions, Sensor
+import lightwand_curve
 
 from ast_evaluator import safe_eval_logged
 
@@ -34,6 +35,7 @@ class Room(Hass):
         self._selector_echo:list = []
         self.weather = None
         self.json_storage = None
+        self._curve_lights:list = []        # the lights that use the circadian curve
 
         self.mqtt = self.get_plugin_api('MQTT')
         # Namespaces for HASS and MQTT
@@ -179,6 +181,15 @@ class Room(Hass):
         self.listen_sensors = self.args.get('listen_sensors', [])
         self.mediaplayers:list = self.args.get('mediaplayers', [])
 
+        # Circadian curve: the 'circadian' block of the room. A key without a value is a block with the
+        # defaults; without the key (or with false) the room has no block.
+        circadian = None
+        if self.args.get('circadian', False) is not False:
+            circadian = self.args['circadian'] if isinstance(self.args['circadian'], dict) else {}
+            _, problems = lightwand_curve.resolve_settings(self.args['circadian'])
+            for _, text in problems:
+                self.log(f"{self.name}: {text}", level = 'WARNING')
+
         # (YAML key, light class options). The order is the order the lights are built in.
         light_lists = (
             ('MQTTLights', {'mqtt_plugin': self.mqtt}),
@@ -199,6 +210,7 @@ class Room(Hass):
             adaptive_sleep_mode = adaptive_sleep_mode,
             # Bedroom: a light Lightwand has on that is turned off by hand stays off until a new mode
             hold_off_by_hand = self.roomtype == 'bedroom',
+            circadian = circadian,
         )
         for key, kind in light_lists:
             for raw in self.args.get(key, []):
@@ -211,6 +223,7 @@ class Room(Hass):
                 )
                 if light is not None:
                     self.roomlight.append(light)
+        self._curve_lights = [light for light in self.roomlight if light._curve is not None]
 
         # Makes a list of all valid modes for room
         for light in self.roomlight:
@@ -417,6 +430,12 @@ class Room(Hass):
             for light in self.roomlight:
                 light._once_import(remember.get(light.lights[0]))
 
+        # Circadian curve: the start of the day of each light (only used when it is from today)
+        circadian = lightwand_data.get('circadian')
+        if isinstance(circadian, dict):
+            for light in self._curve_lights:
+                light._curve_import(circadian.get(light.lights[0]))
+
         # Stored lux is only a fallback until an own lux sensor has reported
         if 'lux' in lightwand_data and not self.weather._own_lux_reporting():
             try:
@@ -443,6 +462,17 @@ class Room(Hass):
                 remember[light.lights[0]] = data
         if remember:
             lightwand_data['remember'] = remember
+        # Circadian curve: the start of the day of each light
+        circadian: dict = {}
+        for light in getattr(self, '_curve_lights', []):
+            try:
+                data = light._curve_export()
+            except Exception:
+                data = None
+            if data:
+                circadian[light.lights[0]] = data
+        if circadian:
+            lightwand_data['circadian'] = circadian
         tmp_storage = f"{self.json_storage}.tmp"
         try:
             os.makedirs(os.path.dirname(self.json_storage) or '.', exist_ok = True)
@@ -539,7 +569,9 @@ class Room(Hass):
         cancel_timer_handler(ADapi = self, handler = self.mode_delay_handler)
         self.mode_delay_handler = None
 
+        old_mode = self.LIGHT_MODE
         self.LIGHT_MODE = modename
+        self._curve_day_start(old_mode, modename)
 
         delay = self._delay_map.get(modename, 0)
         if delay > 0:
@@ -552,6 +584,19 @@ class Room(Hass):
             self.LIGHT_MODE = translations.automagical
 
         self._set_selector_input()
+
+    def _curve_day_start(self, old_mode: str, new_mode: str) -> None:
+        """ Circadian curve: the room leaves a night mode for any mode except another night mode, off or
+        away. That starts the day of the lights on the curve. Called where the room mode is set, before
+        the lights are told about the new mode. """
+
+        if not self._curve_lights or not old_mode.startswith(translations.night):
+            return
+        if new_mode.startswith(translations.night) or new_mode in (translations.off, translations.away):
+            return
+        now = self.datetime().replace(tzinfo = None)
+        for light in self._curve_lights:
+            light._curve_start_event(now)
 
     def _set_selector_input(self) -> None:
         # Options are empty until setup_selector_input has run
@@ -592,7 +637,9 @@ class Room(Hass):
             return
 
         self._cancel_bed_wait()
+        old_mode = self.LIGHT_MODE
         self.LIGHT_MODE = modename
+        self._curve_day_start(old_mode, modename)
         self.reactToChange()
 
         if modename == translations.reset:
@@ -707,7 +754,9 @@ class Room(Hass):
         self.log(f"Bed exited: {self.name} changes to {modename}") ###
         self._cancel_bed_wait()
 
+        old_mode = self.LIGHT_MODE
         self.LIGHT_MODE = modename
+        self._curve_day_start(old_mode, modename)
         self.reactToChange()
 
         if self.LIGHT_MODE == translations.reset:

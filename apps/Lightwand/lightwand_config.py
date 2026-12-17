@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Mapping, Optional, Union
 from pydantic import BaseModel
 
-State = Literal['turn_off', 'turn_on', 'adjust', 'lux_controlled', 'manual', 'pass', 'none', 'adaptive', 'set_once', 'remember']
+State = Literal['turn_off', 'turn_on', 'adjust', 'lux_controlled', 'manual', 'pass', 'none', 'adaptive', 'set_once', 'remember', 'circadian']
 
 def filter_none(d: dict) -> dict:
     return {k: v for k, v in d.items() if v is not None}
@@ -92,12 +92,13 @@ _AUTOMATION_DEFAULTS = {
     'stoptime': '00:00:00',
     'dimrate': None,
     'fixed': False,
+    'glide': None,
 }
 
 @dataclass(init=False)
 class Automation:
     """ One entry of an automations / motionlights list. The YAML entry mixes the keys of the entry
-    itself (time, orLater, dimrate, fixed) with the keys of LightProperties (state, light_data, offset, ...).
+    itself (time, orLater, dimrate, fixed, glide) with the keys of LightProperties (state, light_data, offset, ...).
     Unknown keys are ignored. """
 
     time: str = '00:00:00'
@@ -105,6 +106,8 @@ class Automation:
     stoptime: str = '00:00:00'      # accepted, never read
     dimrate: Optional[int] = None
     fixed: bool = False
+    # 'hue': a 'circadian' entry glides to the next one round the colour wheel
+    glide: Optional[str] = field(default = None, repr = False)
 
     light_properties: LightProperties = field(default_factory=LightProperties, init=False)
 
@@ -136,6 +139,9 @@ class LightSpec:
     adaptive_switch: Optional[str] = None
     adaptive_sleep_mode: Optional[str] = None
     settle_time: int = 15                 # seconds the on/off state must be stable before it is trusted
+    # Circadian curve: the settings of this light (a list of keys). False: the light never follows the
+    # curve of the room by itself.
+    circadian: Any = None
     # ToggleLights only. Set by the room, not read from the light dict by the builder.
     toggle: Optional[int] = None
     num_dim_steps: Optional[int] = None
@@ -156,6 +162,7 @@ class RoomOptions:
     adaptive_switch: Optional[str] = None
     adaptive_sleep_mode: Optional[str] = None
     hold_off_by_hand: bool = False        # roomtype bedroom: a light turned off by hand stays off
+    circadian: Optional[dict] = None      # the 'circadian' block of the room. None: the room has no block
 
 @dataclass
 class LightConfig:
@@ -181,6 +188,7 @@ class LightConfig:
     adaptive_sleep_mode: Optional[str] = None
     settle_time: int = 15
     hold_off_by_hand: bool = False        # from the room (bedroom), not an option of the light
+    circadian: Optional[tuple] = None     # ('circadian' block of the room, 'circadian' of the light)
     # ToggleLights only
     toggle: Optional[int] = None
     num_dim_steps: int = 3

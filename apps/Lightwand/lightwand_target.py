@@ -5,7 +5,7 @@ and Light._apply(target) is the one place that then sends the commands and store
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional, Tuple
 
@@ -28,6 +28,24 @@ class DimPlan:
     target: int                 # brightness the dim ends at
     dimrate: int                # minutes per step
     now: datetime               # when it was decided. The first step is one dimrate later
+
+
+@dataclass(frozen = True)
+class Curve:
+    """ The recipe behind the light_data of an 'on' that takes its brightness or colour from the circadian
+    curve: what is needed to make the same look for a later moment (the tick). """
+
+    base: dict = field(default_factory = dict)  # the keys that are sent as written (no transition)
+    brightness_key: Optional[str] = None        # the brightness comes from the curve, under this key ...
+    brightness_glide: Optional[tuple] = None    # ... or from the glide between two stops: (key, start, end, from, to)
+    offset: int = 0                             # added to that brightness
+    floor: Optional[int] = None                 # motion with its own brightness: never below it
+    colour_key: Optional[str] = None            # the colour temperature of the curve, under this key ...
+    colour_glide: Optional[tuple] = None        # ... or the glide between two stops: (start, end, from, to, hue)
+    night: bool = False                         # the room is in a night mode: the night hold
+    ticks: bool = True                          # False: no refresh (an effect starts again with every command)
+    hold: bool = False                          # the look was made on the night hold
+    anchor: Optional[datetime] = None           # start of the day to store with this command
 
 
 @dataclass(frozen = True)
@@ -70,6 +88,7 @@ class Target:
     adjust_args: Optional[tuple] = None         # what to resolve again when an 'adjust' light is turned on by hand
     once_key: Optional[str] = None              # 'on' from a 'set_once' / 'remember' entry: the key of that entry
     once_full: bool = False                     # ... and light_data is its full send of the day
+    curve: Optional[Curve] = None               # 'on' with brightness / colour from the circadian curve: the recipe
 
     # The decision failed with this exception. What was decided before it is in the other fields:
     # that part is applied, the light command itself is not sent, and the exception is raised.

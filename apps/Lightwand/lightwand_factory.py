@@ -1,21 +1,41 @@
-from lightwand_config import LightSpec, LightConfig, RoomOptions
+from lightwand_config import Automation, LightSpec, LightConfig, RoomOptions
 from lightwand_lights import Light
 from lightwand_lights import MQTTLight
 from lightwand_lights import ToggleLight
 from lightwand_lights import IKEALight
 from lightwand_lights import IKEAMQTTLight
 
+def _follows_curve(spec: LightSpec, room: RoomOptions) -> bool:
+    """ True for a light that gets 'state: circadian' without it being written: the room has a
+    'circadian' block and the light has neither 'automations' nor 'motionlights' in its YAML (a
+    'motionlights' key without a value counts as having it). Never with 'circadian: false' on the light,
+    for a switch entity, a ToggleLight or a Z-Wave binary switch topic. """
+
+    if getattr(room, 'circadian', None) is None or getattr(spec, 'circadian', None) is False:
+        return False
+    if spec.automations is not None or spec.motionlights is not None:
+        return False
+    if getattr(spec, 'toggle', None):
+        return False
+    return not any(str(light).startswith('switch.') or 'switch_binary' in str(light) for light in spec.lights)
+
 def resolve_light_config(spec: LightSpec, room: RoomOptions) -> LightConfig:
     """ The settings one light is built from. An option set on the light wins over the room's,
-    as does an adaptive switch defined on the light. """
+    as does an adaptive switch defined on the light.
+    A light that follows the circadian curve of the room by itself gets the entry 'state: circadian'.
+    That is decided on what is written in the YAML, before the light adds its fallback entries. """
 
     def option(name: str):
         return spec.options.get(name, getattr(room, name)) if spec.options else getattr(room, name)
 
+    automations = spec.automations
+    if _follows_curve(spec, room):
+        automations = [Automation(state = 'circadian')]
+
     config = LightConfig(
         lights = spec.lights,
         light_modes = spec.light_modes,
-        automations = spec.automations,
+        automations = automations,
         motionlight = spec.motionlights,
         lux_constraint = spec.lux_constraint,
         room_lux_constraint = spec.room_lux_constraint,
@@ -32,6 +52,7 @@ def resolve_light_config(spec: LightSpec, room: RoomOptions) -> LightConfig:
         adaptive_sleep_mode = spec.adaptive_sleep_mode or room.adaptive_sleep_mode,
         settle_time = getattr(spec, 'settle_time', 15),
         hold_off_by_hand = room.hold_off_by_hand,
+        circadian = (getattr(room, 'circadian', None), getattr(spec, 'circadian', None)),
     )
     if getattr(spec, 'toggle', None):
         config.toggle = spec.toggle
