@@ -24,6 +24,7 @@ from ast_evaluator import safe_eval_logged
 
 MOTION = ('on', 'open')
 NOT_A_STATE = ('unavailable', 'unknown', None)
+PRESENCE_DELAY = 600                    # seconds the 'presence' mode is held when 'delay' is not given
 _legacy_language_warned:bool = False
 
 class Room(Hass):
@@ -130,8 +131,11 @@ class Room(Hass):
 
         self.active_motion_sensors: Set[str] = set()
 
-        # Presence detection
-        self.trackers = [Sensor.from_yaml(item) for item in self.args.get('presence', [])]
+        # Presence detection. The 'presence' mode is held for 'delay' seconds after a tracker comes home
+        # (default PRESENCE_DELAY; motion and bed sensors default to 0)
+        self.trackers = [
+            Sensor.from_yaml({'delay': PRESENCE_DELAY, **item}) for item in self.args.get('presence', [])
+        ]
         ishome = not self.trackers
         for tracker in self.trackers:
             self.listen_state(self.presence_change, tracker.sensor,

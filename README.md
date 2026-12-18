@@ -32,13 +32,12 @@ AppDaemon is a loosely coupled, multi-threaded, sandboxed Python execution envir
 
 1. Have Home Assistant and AppDaemon **4.5 or newer** up and running. Lightwand needs pydantic 2, which AppDaemon 4.5 and later include.
 
-2. `git clone` into your [AppDaemon](https://appdaemon.readthedocs.io/en/latest/) `apps` directory.
-2. Add configuration to a `.yaml` or `.toml` file to enable the `ElectricalManagement` module.
-3. Add the configuration to your `.yaml` file:
+2. `git clone` into your [AppDaemon](https://appdaemon.readthedocs.io/en/latest/) `apps` directory. Update later with `git pull`.
+3. Add one app per room to a `.yaml` file in your `apps` directory. The app name is the room name; do not use `_` in it (see Change Mode in One Room).
 
 **Minimum Configuration** 
 ```yaml
-your_room_name:
+livingroom:
   module: lightwand
   class: Room
   Lights:
@@ -147,10 +146,13 @@ day:
 | `automagical` | Default automation mode for day-to-day usage with lux constraints and conditions. |  
 | `morning` | Acts like `automagical` mode with lux/conditions but can be used with specific light settings. |  
 | `reset` | Resets modes or adustments on lights back to their `automagical` mode settings. |  
-| `away` | Defaults to **off** with motion detection disabled. |
-| `night` / `off` | Defaults to **off** with motion detection disabled. |  
-| `fire` / `wash` | Turns lights on with **maximum brightness**. |  
+| `away` | Defaults to **off** with motion detection disabled (except `roomtype: hallway` and `outdoor`). |
+| `night` | Defaults to **off** with motion detection disabled (except with `night_motion`). Every mode name that starts with `night` acts the same. |  
+| `off` | Defaults to **off** with motion detection disabled. Only the exact name `off`: a name that only starts with `off` is not special. |  
+| `fire` / `wash` | Turns lights on with **maximum brightness**. `fire` is applied at once in every room, also during a mode delay or a bed hold. |  
+| `false-alarm` | Ends a `fire`: the lights go back to what they do in `automagical`. |  
 | `custom` | Manual control — **disables all automation**. |  
+| `presence` | Not sent as an event. Set by the presence trackers, see Motion Sensors and Presence Trackers. |  
 
 > [!NOTE]  
 > These are the names that can be translated to your preference in the translations.json file
@@ -158,7 +160,8 @@ day:
 **Custom Mode Names**  
 - With the exception of `automagical`, `custom` and `reset`, you can define **any** mode name in `light_modes`.  
 - You can **overwrite** default behavior by configuring the mode.  
-- In addition to `night` (or its translation, such as `nacht`) mode you can configure modes beginning with night, for instance `night-kid-bedroom`. All modes starting with night or off will by default disable motion detection.
+- In addition to `night` (or its translation, such as `nacht`) mode you can configure modes beginning with night, for instance `nightKid`. All modes starting with night will by default turn the light off and disable motion detection. This is not the case for `off`: only the exact name `off` is the built-in off. To turn off one room, send `off_<appName>` (see Change Mode in One Room).
+- A room only reacts to a mode that one of its lights defines in `light_modes`, or to a built-in name. Any other mode is ignored by that room. `morning` sent to a room where no light defines it is taken as `automagical`.
 
 ---
 
@@ -172,17 +175,21 @@ The design is to use `automagical` in your automations / mode management apps an
 ### 🏠 Change Mode in One Room  
 To change the mode for a single room, use the mode name + `_appName`.  
 - `appName` is the name you defined for your app in the configuration.  
+- The mode always comes first: `off_kitchen` turns off the room `kitchen`, `night_bedroom` sets only the bedroom to night. `kitchen_off` does **not** work: it is read as the mode `kitchen` for a room called `off`, and is ignored.  
+- Every built-in name works this way, also `reset_kitchen`, `custom_kitchen` and `wash_kitchen`.
 
 > [!NOTE]  
-> Avoid using underscore `_` in your names.
+> Do not use underscore `_` in app names or mode names. Lightwand splits a mode at the first `_` into mode and room, and logs a WARNING at start for an app name or a mode name with `_`.
 
 As an alternative to firing an event, you can use a **Home Assistant selector** with `selector_input`.  
 - The app will update the selector options dynamically based on `MODE_CHANGE` events.
 - Version 2.0.0 and later auto populates the selector_input with valid modes for the room.
 - Use `selector_input_exclude_modes` to exclude mode names from the selector. Note that if the active mode is not in the selector it will show the old name.
+- The options are written 30 seconds after the app starts. `fire`, `false-alarm`, `reset` and `presence` are never in the list.
+- Choosing `automagical` in the selector works as `reset`. A mode chosen in the selector is applied at once: the bedroom night lock, `prevent_off_to_automagical`, `prevent_night_to_morning`, the mode delays and a bed hold do not stop it.
 
 ```yaml
-your_room_name:
+livingroom:
   ...
   selector_input: input_select.livingroom_mode_light
   selector_input_exclude_modes:
@@ -226,13 +233,13 @@ your_room_name:
    | Parameter | Required | Description |
    |---|---|---|
    | `language_file` | No | Path to your copy of `translations.json`. The file in the Lightwand folder is used if omitted. |
-   | `language` | No | Language key in the file (`en`, `de`, `no` in the supplied file). `en` if omitted. |
+   | `language` | No | Language key in the file (`en`, `de`, `no` in the supplied file). `en` if omitted. Quote it: `language: "no"`. Without quotes YAML reads `no` as false, and the language is not changed. |
 
 4. **Make the apps that use mode names start after it**  
    Add `dependencies` to every Lightwand room and every other app that uses the mode names (ModeManagement, ElectricalManagement, and so on):  
 
    ```yaml
-   your_room_name:
+   livingroom:
      module: lightwand
      class: Room
      dependencies: mode_translation
@@ -253,7 +260,7 @@ Changes in 2.3.0 that you will notice: a missing or invalid `language_file` no l
 
 4. **Consistency Across the System**  
    If you translate a word (for instance, `"off"` → `"aus"` and `"night"` → `"nacht"`), **every** app that uses the translation will recognize the new word.
-   These mode names are pre defined and have some logic behind it and you can then do modes like "nachtKinderzimmer" (nightChildRoom) to treat the room as in night mode. To turn off only in the livingroom you would use "aus_Wohnzimmer". If you have translated `"off"` → `"aus"` a call like `off_LivingRoom` would be interpreted as a *custom* mode named `"off"` rather than the built‑in off‑logic, leading to unexpected behaviour.
+   These mode names are pre defined and have some logic behind it and you can then do modes like "nachtKinderzimmer" (nightChildRoom) to treat the room as in night mode. To turn off only in the livingroom you would use "aus_Wohnzimmer". If you have translated `"off"` → `"aus"`, a call like `off_LivingRoom` is not the built-in off: the room ignores it, unless a light defines a mode named `"off"`.
 
    The translated names will need to be changed throughout your entire setup in everything from scripts to other automations.
 
@@ -277,7 +284,7 @@ Changes in 2.3.0 that you will notice: a missing or invalid `language_file` no l
 ---
 
 > **Note**  
-> Translating night and off also results in the app checking if a mode name starts with the translated mode name equivalent, to turn off and prevent motion.
+> Translating night also results in the app checking if a mode name starts with the translated name (for example `nacht`), to turn off and prevent motion. Off is only matched as the exact (translated) name.
 
 With this approach you can keep your translations clean, maintain logical consistency across your automations, and extend Lightwand with your own custom modes when needed.
 ---
@@ -297,7 +304,7 @@ Nothing has to change in your YAML: every new option is optional and the default
 - `prevent_off_to_automagical` also stops `morning`.  
 - A bed that is occupied now also holds `away` until the bed is exited (see Bed Sensors below).  
 - A broken or missing mode file no longer stops the room from starting.  
-- The default of `delay` for motion sensors and presence trackers is `0`, which is what the code always used.  
+- The default of `delay` for motion sensors and presence trackers is `0`, which is what the code always used. (Lightwand 2.6.0 changes the presence default to 600 seconds.)  
 - `state: manual` now really means no interaction: no on/off from motion, and no turn off when lux or conditions fail. Manual wins over `motionlights`.  
 - Rooms with `exclude_from_custom` (and bedroom/outdoor rooms) still ignore a house-wide `custom` or `wash`, but now accept `custom_<room>` / `wash_<room>` and the modes from the room's own `selector_input`.  
 - With `verify_if_executed`, a light that did not follow the command is sent the command again (at most 3 times, then one warning).  
@@ -325,6 +332,11 @@ Nothing has to change in your YAML. What you will notice:
 - Bedrooms (`roomtype: bedroom`), also without `take_manual_control`: a light turned off by hand now stays off until a new mode, `reset`, or you turn it on. Anything that turns the light off counts, also another app.  
 - `state: adjust` lights get their level every time they are turned on by hand.  
 - Fixed: fire and wash no longer lock a Z-Wave `value` light. A media player with failing lux no longer turns a locked light off. New INFO lines when a lock starts and ends.  
+- New: the colour wheel (`color_wheel` and the `color_` keys in the `circadian:` block), see Colour wheel below.  
+- New: `glide: hue` on a `state: circadian` stop takes `direction: forward` or `direction: reverse`. A `glide: hue` that ends on a colour outside the colour wheel no longer jumps at the end.  
+- New: a `state: adjust` entry without a brightness, in a room or light with a `circadian:` block, takes its level from the curve.  
+- New tool: `tools/lightwand_preview.py` plays a colour wheel day on your lights in a few minutes (see Preview).  
+- Bug fix: a presence tracker without `delay` now holds the `presence` mode for 600 seconds (10 minutes) after it comes home. Since 2.0.0 the default was 0, so the `presence` light mode ended at once and was never seen. A `delay` you set yourself is unchanged; set `delay: 0` to keep the old behaviour.  
 
 ## 📈 Configuring Light Behavior
 
@@ -334,13 +346,16 @@ Nothing has to change in your YAML. What you will notice:
 **Example**:
 ```yaml
       automations:
-        light_data:
-          brightness: 80
-          transition: 3
-          color:
-            x: 0.5075
-            y: 0.4102
+        - time: '08:00:00'
+          light_data:
+            brightness: 80
+            transition: 3
+            color:
+              x: 0.5075
+              y: 0.4102
 ```
+- `light_data` with only colour keys (`color_temp`, `color`, `xy_color` ...) or only `effect` turns the light on and leaves the brightness as it is.
+- Z-Wave dimmers (MQTT topics with `switch_multilevel`) take `value` 0-99. A higher `value` is sent as 99.
 Lightwand can be used together with the [Adaptive Lighting custom component for Home Assistant](https://github.com/basnijholt/adaptive-lighting) to automatically adjust the minimum and maximum brightness in modes, in addition to turning lights on and off. However, Lightwand does not know what brightness level Adaptive Lighting will set, so when combined with motion the light may dim instead of brighten when motion is detected.
 
 - To use **Adaptive Lighting** in automations, motionlights, or modes, define `state: adaptive`. [Check out the wiki for Adaptive Lighting setup](https://github.com/Pythm/ad-Lightwand/wiki/Combining-Lightwand-with-Adaptive-Lighting-Custom-Component).
@@ -484,7 +499,7 @@ All keys are optional. The block of the room applies to every light in the room.
 
 #### Example: a room with the block
 ```yaml
-your_room_name:
+livingroom:
   module: lightwand
   class: Room
   circadian:
@@ -599,7 +614,7 @@ A fade between two stops goes in a straight line through the colour wheel: red t
 `color_wheel: true` on a light (or on the room) is all you need: the defaults give a red morning that turns to blue in the evening, through magenta. Brightness still comes from the curve. Lights without the key keep the white curve or their own stops.
 
 ```yaml
-your_room_name:
+livingroom:
   module: lightwand
   class: Room
   circadian:                        # times, brightness and the white curve, as before
@@ -686,7 +701,7 @@ A winter day, sunrise 09:15, leaving night at 07:00:
 ```bash
 export HA_TOKEN=your_long_lived_token
 python3 tools/lightwand_preview.py --ha-url http://homeassistant.local:8123 \
-    --config /path/to/apps/lightwand.yaml --room your_room_name \
+    --config /path/to/apps/lightwand.yaml --room livingroom \
     --entity zigbee2mqtt/living_room_strip=light.living_room_strip \
     --entity zigbee2mqtt/tv_corner_strip=light.tv_corner_strip \
     --minutes 3 --sunrise 09:15 --sunset 15:30 --reset
@@ -807,7 +822,7 @@ Configure `motionlights` to define how lights react to motion detection.
 > When motion is active, the light will **not dim down**. Motion detection will also **not reduce brightness** if another mode sets brightness higher.  
 
 > [!NOTE]  
-> If **media players are on** or **night/off mode** is active, motion detection is **deactivated**.  
+> Motion detection is **deactivated** while a **media player is on**, in `off` and `custom`, in a night mode (unless `night_motion`), and in `away` (unless `roomtype: hallway` or `outdoor`). A light without `motionlights` never reacts to motion.  
 
 ---
 
@@ -848,7 +863,7 @@ Light modes are defined under `light_modes` as an array. They can include:
               light_data:
                 brightness: 15
                 transition: 3
-        - mode: low_with_Automation
+        - mode: lowAutomation
           automations:
             - light_data:
                 brightness: 20
@@ -856,6 +871,11 @@ Light modes are defined under `light_modes` as an array. They can include:
 
 > [!TIP]  
 > Use `noMotion: True` in a mode to **prevent motion detection** from altering the light.  
+
+- A mode with a list in `automations` takes its settings from that list only. `state`, `light_data` and `offset` written directly on the same mode are ignored.
+- A mode with its own `motionlights` uses them for motion in that mode. A mode with only `motionlights` keeps the light off when there is no motion.
+- Without its own `motionlights`, motion in a mode uses the light's `motionlights`, but never makes the light darker than the mode: if the mode is brighter, the mode's look stays. A mode with `state: manual` or `state: pass` is left as it is at motion.
+- A light that does not define the room's current mode does what it does in `automagical`, except in the built-in `away`, `off`, `night` (off), `fire`, `wash` (maximum) and `custom` (nothing).
 
 ---
 
@@ -881,8 +901,8 @@ Use `offset` to dynamically increase or decrease brightness for dimmable lights 
 
 #### **Room-Level Options**  
 - `exclude_from_custom`: Excludes the room from house-wide `custom` and `wash` events (useful for outdoor or kid’s rooms). The room can still be set explicitly with `custom_<appName>` / `wash_<appName>` or by its own `selector_input`. Bedrooms and outdoor rooms behave the same way.  
-- `prevent_off_to_automagical`: Keeps lights `off` if a new mode is `automagical`.  
-- `prevent_night_to_morning`: Keeps lights in `night` mode if a new mode is `morning` or `automagical`.  
+- `prevent_off_to_automagical`: While the room is in `off`, a new `automagical` or `morning` is ignored. `reset` and other modes still work.  
+- `prevent_night_to_morning`: While the room is in a night mode, a new `morning` or `automagical` is ignored. `reset` and other modes still work.  
 
 > [!TIP]  
 > If preventing automagical mode, use `reset` mode or set a light mode for the spesific room to turn on lights.
@@ -890,14 +910,21 @@ Use `offset` to dynamically increase or decrease brightness for dimmable lights 
 
 #### **Light and Room-Level Options**  
 - `night_motion`: Enables motion detection during `night` mode.  
-- `dim_while_motion`: Enables dimming of lights when motion is detected.
+- `dim_while_motion`: Enables dimming of lights when motion is detected: while there is motion, timed motion entries, lux and conditions keep updating the light (it may dim or turn off). Without it the motion look stays until motion ends.
 - `take_manual_control`: Keeps a light the way you changed it by hand. On by default for `roomtype: kitchen` and `livingroom`. See Manual Changes to Lights below.
+- `verify_if_executed`: Checks 17 seconds plus the transition after each command that the light followed it, and sends the command again if not (up to 3 times, then one WARNING).
 
-These options can be configured either for room or for each individual -lights.
+These options can be configured either for room or for each individual -lights. On a light, `options` can also be a dict that turns a room option off for that light only:
+```yaml
+    - lights:
+      - light.kitchen_table
+      options:
+        take_manual_control: false
+```
 
 #### **Holiday Lights Control**
 Set an `input_boolean` (or similar) as `enable_light_control` for switches/lights you only use for special occations like christmas or during winter time.  
-The app will control the light/switch only if this switch is ON. The switch is read when the app starts, so restart the app after changing it.  
+The app will control the light/switch only if this switch is ON. The switch is read when the app starts, so restart the app after changing it. Use `light_control_state` on the light to use another state than `on` (for example `light_control_state: 'off'`).  
 If the switch is OFF, the app will leave the light untouched, allowing other tasks to use it.
 
 > **NOTE**  
@@ -951,10 +978,12 @@ Below is a quick overview of the pre‑configured room types – more advanced o
 - **Weather Data**: Use the [ad-Weather](https://github.com/Pythm/ad-Weather) app for **optimal integration**. It consolidates all your weather sensors into a single app and publishes events for other apps to consume.  
   > ⚠️ **Important**: If a room has its own outdoor lux sensor (`OutLux_sensor`, `OutLuxMQTT`, `_2`), the room uses **those** while they report, and the lux from the `ad-Weather` app if they have been silent for 20 minutes. Use it for a room on another side of the house: configure the main sensor in `ad-Weather` and the other side's sensor in the room. A sensor configured in both places is just used twice. Without own sensors the lux from `ad-Weather` is used. Rain always comes from `ad-Weather`; a value it does not have is sent as `None` and counts as no rain.
 
-You can define **two outdoor lux sensors**. The second sensor can be defined with a suffix of `_2`. The app will use the **higher lux value** or the **last updated value** if the other sensor hasn't updated in the last 15 minutes. Use `OutLux_sensor` for Home Assistant sensors and `OutLuxMQTT` for MQTT sensors.
+You can define **two outdoor lux sensors**. The second sensor can be defined with a suffix of `_2`. The app will use the **higher lux value** or the **last updated value** if the other sensor hasn't updated in the last 15 minutes. Use `OutLux_sensor` for Home Assistant sensors and `OutLuxMQTT` for MQTT sensors. Always configure the first one (`OutLux_sensor` or `OutLuxMQTT`): a `_2` sensor alone is a wrong configuration.
 
 - Only **one room lux sensor** can be defined, and it can be either an MQTT or Home Assistant entity.  
-- **Rain sensors** currently only support Home Assistant entities.  
+- MQTT lux sensors are read from `illuminance` (Zigbee2MQTT) or `value` (Z-Wave) in the payload.  
+- **Rain** comes only from the `ad-Weather` app. With rain above 1, `lux_constraint` is raised by 1.5 times.  
+- Lux changes are applied at most once every 2 minutes. A change that comes inside those 2 minutes, or while a mode delay runs, is applied when it ends.  
 
 **Example**:  
 ```yaml
@@ -980,10 +1009,19 @@ You can define the **time delay** (in seconds) after motion detection before the
       constraints: "self.now_is_between('06:50:00', '23:00:00') and self.get_tracker_state('person.wife') == 'home' or self.get_state('switch.coffee_machine') == 'on' "
 ```
 
+- A Home Assistant motion sensor counts as motion when it is `on` or `open`. Any other state, also `unavailable` or `unknown`, counts as no motion and starts the `delay` countdown.  
+- An MQTT motion sensor is read from `occupancy` (Zigbee2MQTT), `value` 8 / 0 (Z-Wave) or `contact` (`false` = open = motion).  
+- `delay` (default 0) is how long the light stays in its motion look after the last sensor reports no motion.  
+
 > [!TIP]  
 > Tracker will set mode as `away` when not home, but there are **no restrictions** on calling new modes or switching to `automagical` when in `away` mode.  
 
-For **presence tracking**, define the trackers in the `presence` section. When a tracker is `home`, the app will switch to `presence` mode.  If `presence` is not defined in `light_modes` or constraints are not met then the room will switch to `automagical` mode. If all defined trackers are **not home**, the room will switch to `away` mode.  
+For **presence tracking**, define the trackers in the `presence` section (`tracker` or `sensor`, `delay`, `tracker_constraints` or `constraints`). When a tracker is `home`, the app will switch to `presence` mode.  If `presence` is not defined in `light_modes` or constraints are not met then the room will switch to `automagical` mode. If all defined trackers are **not home**, the room will switch to `away` mode.  
+- `presence` works like a welcome-home mode on top of the room's mode: it is applied when a tracker comes home, and held for that tracker's `delay` seconds (default 600, 10 minutes), like motion. Then the room's own mode applies again.  
+- A tracker that becomes `unavailable` or `unknown` is ignored: it does not set the room to `away`.  
+- A room in `off` or `custom` is not set to `away`.  
+- Someone coming home while the room is in `away` (also after leaving during the night) sets the room to `automagical`.  
+- At start-up the mode stored in the room's file (see Persistent Storage) wins over the trackers.  
 
 **Example**:  
 ```yaml
@@ -1001,7 +1039,11 @@ For **presence tracking**, define the trackers in the `presence` section. When a
 - The `bed_sensors` feature keeps the room in **night** mode until the bed is exited.  
   You can define a constraint for the bed sensor that, when it is not true, prevents the bed from being considered *occupied*.
 - While a bed is occupied and the room is in night, every mode that would take the room out of night (`automagical`, `morning`, `reset`, `away` ...) is held as the *pending* mode. The newest pending mode wins. When all beds are empty for `delay` seconds the pending mode is applied, or `automagical` if there is none. Only this room changes. Lightwand never sends a house wide mode, so doors and other apps are not affected by someone leaving the bed.  
-- `fire` is always applied at once. A new night mode is also applied at once.
+- `fire` is always applied at once. A new night mode and `off` are also applied at once.
+- A mode chosen in the room's `selector_input` is applied at once and ends the wait.
+- When everyone leaves (all presence trackers not home), the room goes to `away` at once and the wait ends.
+- A bed counts as occupied when its sensor is `on` and its `constraints` (if any) are true. The `constraints` are written like the motion sensor constraints (`self` is the room).
+- Bed sensor entries take `sensor`, `delay` and `constraints`, or a plain entity id. `bed_sensor` is not a valid key.
 
 **Example**:  
 ```yaml
@@ -1020,7 +1062,11 @@ Sorted by **priority** if more than one media player is defined in a room. You c
 - Define `light_data` in `light_modes` for the corresponding mode.  
 
 **Behavior**:  
-- The "media mode" will **override** automagical lighting behavior when motion is detected, during `morning`, `automagical`, or `night*` modes.
+- The "media mode" will **override** automagical lighting behavior when motion is detected, during `automagical`, `reset` or `night*` modes. A media player that turns on in `morning` sets the room to `automagical` first. In other modes (`away`, `off`, your own modes) media players do nothing.
+- A media player counts as on in every state except `off`, `idle`, `paused`, `unavailable` and `unknown`. Lightwand only reacts to a change from exactly `off` to `on` and from `on` to `off`; a media player that goes from `idle` to `playing` is only seen at the next check (motion, mode, lux). For a TV or a console, a sensor or a template that reports `on` / `off` works best.
+- The first media player in the list that is on decides the mode. A light that does not define the media mode does what it does in `automagical`.
+- A light whose `conditions` or lux fail in the media mode is turned off, unless its `keep_on_conditions` are met or the media mode is `state: manual` for it.
+- Motion is not used while a media player is on. A media player does not end a manual lock.
 
 > [!TIP]  
 > Define a `delay` for media players that report `on` states shortly after being turned off. This prevents lights from dimming up and down repeatedly.  
@@ -1150,7 +1196,7 @@ In a room with `roomtype: bedroom` a light that Lightwand has on and that you tu
 ---
 
 ### 🔄 Persistent Storage  
-Each lightwand app will write the current light mode on termination to a json file and read it on initialization. The same file keeps the light data stored by `remember` and when `set_once` / `remember` last sent their full `light_data`. Under `circadian` it keeps the start of the day of each light on the circadian curve. That start is only used after a restart on the same day. After a restart a curve light waits for the next event; send `reset` to set it at once. Default location for json files is ```pyton {self.AD.config_dir}/persistent/lightwand/ ```. You can overrule this by defining `json_path`.  
+Each lightwand app will write the current light mode on termination to a json file and read it on initialization. The same file keeps the light data stored by `remember` and when `set_once` / `remember` last sent their full `light_data`. Under `circadian` it keeps the start of the day of each light on the circadian curve. That start is only used after a restart on the same day. After a restart a curve light waits for the next event; send `reset` to set it at once. Default location for json files is `<AppDaemon config dir>/persistent/lightwand/`. You can overrule this by defining `json_path`. At start-up the stored mode wins over the presence trackers.  
 The file is deliberately only written on termination (restart, reload or stop) and not on every mode change, so a Raspberry Pi with an SD card is not worn out. After a power cut or a killed container the room starts with the mode from the last clean stop. A missing, empty or broken file, or a stored mode that no longer exists, is ignored with a log message and the room starts in `automagical`.
 
 ### 🧱 Namespaces  
@@ -1161,11 +1207,14 @@ HASS_namespace: default
 ```
 
 ### 🔄 Delays & Network Health  
-Add delays to avoid network congestion:  
+Add delays to avoid network congestion when the whole house changes mode at once:  
 ```yaml
   mode_turn_off_delay: 2
   mode_turn_on_delay: 2
 ```
+- `mode_turn_off_delay` (seconds, default 0) is used for `away`, `off` and `night`. `mode_turn_on_delay` (default 0) for `automagical` and `morning`. Other modes, night variants like `nightKid`, and `fire` have no delay.
+- A new mode cancels a delay that is still running.
+- Motion end, presence, a media player turning off and a change of a `listen_sensors` entity do not wait for a running delay: they apply the current mode at once.
 
 ##### Add delay to every change
 You can also add a random delay `random_turn_on_delay` defined with an number, and the lights in the room, will be turned on/off randomly between zero and the given number in seconds. This applies to every change, including motion.
@@ -1179,7 +1228,7 @@ You can also add a random delay `random_turn_on_delay` defined with an number, a
 ## 📌 Notes & Tips  
 - Use **MQTT Explorer** to find device topics.  
 - **Group Zigbee devices** in your controller to reduce network load.  
-- **Adaptive Lighting** can be used with `adaptive_switch` and `adaptive_sleep_mode`.  
+- **Adaptive Lighting** can be used with `adaptive_switch` and `adaptive_sleep_mode`. An `adaptive_sleep_mode` set on the room is given to every light; in a night mode such a light only turns the sleep switch on and is not turned off. Put it on the lights that use `state: adaptive`.  
 
 ---
 
@@ -1188,13 +1237,14 @@ Easisest to start off with is to copy this example and update with your sensors 
 
 ## App configuration
 ```yaml
-your_room_name:
+livingroom:
   module: lightwand
   class: Room
-  # Configure path to store Json for mode and lux data. This will give you some persistency when restarted. Adds 'your_room_name' + '.json' to the json_path
+  # Configure path to store Json for mode and lux data. This will give you some persistency when restarted. Adds 'livingroom' + '.json' to the json_path
   json_path: /path/to/your/storage/
-  language_file: /conf/apps/Lightwand/translations.json
-  lightwand_language: no
+  # Translated mode names: use the ModeTranslation app, see Translating or Changing Modes
+  roomtype: livingroom
+  selector_input: input_select.livingroom_mode_light
 
   # Namespaces for MQTT and HASS if other than default.
   MQTT_namespace: mqtt
@@ -1206,7 +1256,7 @@ your_room_name:
   OutLuxMQTT_2: zigbee2mqtt/OutdoorLux2
   RoomLux_sensor: sensor.room_lux_sensor
   RoomLuxMQTT: zwave/KITCHEN_sensor/sensor_multilevel/endpoint_0/Illuminance
-  # HA sensor for detection of rain. If rain is detected, it will raise lux constraint by * 1.5
+  # Rain comes from the ad-Weather app. If rain is detected, it will raise lux constraint by * 1.5
   # Listen to sensors to update Lights when there is a change
   listen_sensors:
     - person.wife
@@ -1225,7 +1275,7 @@ your_room_name:
       delay: 60
       motion_constraints: "self.now_is_between('06:30:00', '21:00:00')"
   MQTT_motion_sensors:
-    - motion_sensor: zigbee2mqtt/
+    - motion_sensor: zigbee2mqtt/hall_motion
       delay: 60
       motion_constraints: "self.now_is_between('06:30:00', '21:00:00')"
   # Presence tracker detection. Configuration is same as motion sensors
@@ -1245,6 +1295,11 @@ your_room_name:
       mode: pc
     - mediaplayer: media_player.tv
       mode: tv
+      delay: 30
+  # Bed sensors keep the room in night until the bed is exited
+  bed_sensors:
+    - sensor: binary_sensor.bed_occupied
+      delay: 5
   # Add delay to turn on/off lights.
   mode_turn_off_delay: 2
   mode_turn_on_delay: 2
@@ -1301,7 +1356,7 @@ your_room_name:
         state: turn_off # Turn off at given time even when motion.
         fixed: True
       light_modes:
-        - mode: night_kid
+        - mode: nightKid
           light_data:
             brightness: 10
         - mode: presence
@@ -1323,7 +1378,7 @@ your_room_name:
         - mode: tv
           state: lux_controlled
           offset: -50
-        - mode: with_automations_and_motions
+        - mode: evening
           automations:
           - time: '00:00:00'
             light_data:
@@ -1375,15 +1430,19 @@ key | optional | type | default | introduced in | description
 `class` | False | string | | v1.0.0 | The name of the Class.
 `HASS_namespace` | True | string | default | v1.1.0 | HASS namespace
 `MQTT_namespace` | True | string | mqtt | v1.1.0 | MQTT namespace
-`options` | True | list | False | v1.1.5 | Can contain exclude_from_custom to exclude the room from custom mode, night_motion to allow motion detection during night, dim_while_motion, and verify_if_executed. With verify_if_executed Lightwand checks a few seconds after each command (17 s plus the transition time) that the light followed, and sends the same command again if it did not (up to 3 times per command, then a WARNING is logged and the room waits for the next command)
-`json_path` | True | string | | v1.0.0 | Use Json for persistency when restarted. Adds 'your_room_name' + '.json' to the json_path
+`options` | True | list | | v1.1.5 | Can contain exclude_from_custom to exclude the room from house-wide custom and wash, night_motion to allow motion detection during night, dim_while_motion, take_manual_control, prevent_off_to_automagical, prevent_night_to_morning and verify_if_executed. With verify_if_executed Lightwand checks a few seconds after each command (17 s plus the transition time) that the light followed, and sends the same command again if it did not (up to 3 times per command, then a WARNING is logged and the room waits for the next command)
+`roomtype` | True | string | normal | v2.1.0 | `outdoor`, `bedroom`, `hallway`, `livingroom` or `kitchen`. See Room Types
+`json_path` | True | string | `<config>/persistent/lightwand/` | v1.0.0 | Use Json for persistency when restarted. Adds 'livingroom' + '.json' to the json_path
+`selector_input` | True | string | | | `input_select` that shows and sets the mode of the room
+`selector_input_exclude_modes` | True | list | | v2.0.0 | Modes left out of the selector
+`dependencies` | True | string or list | | | AppDaemon key. `mode_translation` only when you have that app, see Translating or Changing Modes
 `OutLux_sensor` | True | sensor | | v1.0.0 | Sensor for Lux detection
 `OutLuxMQTT` | True | MQTT sensor | | v1.0.0 | Lux detection via MQTT
 `OutLux_sensor_2` | True | sensor | | v1.0.3 | Secondary Sensor for Lux detection
 `OutLuxMQTT_2` | True | MQTT sensor | | v1.0.3 | Secondary Lux detection via MQTT
 `RoomLuxMQTT` | True | string | | v1.0.0 | MQTT lux sensor for lux control and constraint
 `RoomLux_sensor` | True | string | | v1.0.0 | HA Lux sensor for lux control and constraint
-`mediaplayers` | True | dict | | v1.0.0 | Media players sorted by priority if more than one mediaplayer is defined
+`mediaplayers` | True | list | | v1.0.0 | Media players sorted by priority if more than one mediaplayer is defined. Each entry: `mediaplayer` (entity), `mode` (the light mode to use) and `delay` (seconds the player must be off, default 0)
 `motion_sensors` | True | dict | | v1.0.0 | HA Motion sensors
 `MQTT_motion_sensors` | True | dict | | v1.0.0 | MQTT motion sensors
 `presence` | True | dict | | v1.0.0 | HA Presence detection
@@ -1393,9 +1452,9 @@ key | optional | type | default | introduced in | description
 `IKEALights` | True | list | | v2.4.0 | HA lights that get brightness and colour as separate commands (IKEA Trådfri)
 `IKEAMQTTLights` | True | list | | v2.4.0 | MQTT lights that get brightness and colour as separate commands (IKEA Trådfri)
 `listen_sensors` | True | list | | v1.1.0 | List of sensors to listen to state change for updating light
-`mode_turn_off_delay` | True | int | | v1.3.1 | Add delay to turn on and off
-`mode_turn_on_delay` | True | int | | v1.3.1 | Add delay to turn on and off
-`random_turn_on_delay` | True | int | | v1.3.2 | Add delay to turn on and off
+`mode_turn_off_delay` | True | int | 0 | v1.3.1 | Seconds of delay for `away`, `off` and `night`
+`mode_turn_on_delay` | True | int | 0 | v1.3.1 | Seconds of delay for `automagical` and `morning`
+`random_turn_on_delay` | True | int | 0 | v1.3.2 | Random delay from 0 to this many seconds on every change, also motion
 `night_lock_start` | True | time | 10:00:00 | v2.4.0 | Bedroom only. Start of the period where `automagical`/`reset` cannot take the room out of night
 `night_lock_end` | True | time | 05:00:00 | v2.4.0 | Bedroom only. End of that period
 `adaptive_switch` | True | string | | v1.3.3 | HA switch to turn on/off Adaptive Lighting
@@ -1404,24 +1463,31 @@ key | optional | type | default | introduced in | description
 ### Key definitions to add to motion and presence sensors
 key | optional | type | default | introduced in | description
 -- | -- | -- | -- | -- | --
-`motion_sensor` | True | sensor | | v1.0.0 | Motion sensor
-`delay` | True | int | 0 | v1.0.0 | Input delay in seconds before light turns back from motion to current mode. Presence trackers and bed sensors use the same key and the same default
-`motion_constraints` | True | string | | v1.0.0 | if statement that must be true for motion to activate. Inherits Appdaemon API to self
+`motion_sensor` | True | sensor | | v1.0.0 | Motion sensor. `sensor` also works. In `presence` the key is `tracker` (or `sensor`)
+`delay` | True | int | 0 | v1.0.0 | Input delay in seconds before light turns back from motion to current mode. Bed sensors use the same key and default. Presence trackers use the same key with default 600: how long the `presence` mode is held after the tracker comes home
+`motion_constraints` | True | string | | v1.0.0 | if statement that must be true for motion to activate. Inherits Appdaemon API to self. `constraints` also works. In `presence` the key is `tracker_constraints` (or `constraints`)
 `bed_sensors` | True | list | | v1.1.6 | Room key. Each entry is a sensor id or a dict with `sensor`, `delay` and `constraints`. The room waits until the bed is exited to leave night
 ### Key definitions to add to Lights
 key | optional | type | default | introduced in | description
 -- | -- | -- | -- | -- | --
-`lights` | True | list | | v1.0.0 | list of lights
-`automations` | True | dict | | v1.0.0 | Configure default light behaviour for 'automagical' mode with automations
-`motionlights` | True | dict | | v1.0.0 | Configure default light behaviour for motion detected
-`light_modes` | True | dict | | v1.0.0 | Name of mode. Define light modes to change light accordingly
+`lights` | False | list | | v1.0.0 | list of lights. Only the first one is watched for changes by hand
+`automations` | True | list | | v1.0.0 | Configure default light behaviour for 'automagical' mode with automations
+`motionlights` | True | list or dict | | v1.0.0 | Configure default light behaviour for motion detected. A list of timed entries, or one entry as a dict
+`light_modes` | True | list | | v1.0.0 | Name of mode. Define light modes to change light accordingly
+`options` | True | list or dict | room's | v1.1.5 | night_motion, dim_while_motion, take_manual_control, verify_if_executed for this light. As a dict (`take_manual_control: false`) it turns a room option off for this light
+`adaptive_switch` / `adaptive_sleep_mode` | True | string | room's | v1.3.3 | Adaptive Lighting switches for this light
+`enable_light_control` | True | string | | | Entity that must have `light_control_state` at start for the light to be controlled
+`light_control_state` | True | string | on | | The state `enable_light_control` must have
 `lux_constraint` | True | int | | v1.0.0 | Outdoor lux constraint
 `room_lux_constraint` | True | int | | v1.0.0 | Room lux constraint. The room's own light is seen by the room lux sensor, see the note under the conditions example
 `conditions` | True | list | | v1.0.0 | Conditions as if statement. Inherits Appdaemon Api as ADapi. First item can be `any` or `all` (default `all`)
 `keep_on_conditions` | True | list | | v2.4.0 | Keeps the light on when met, even if the lux constraint would turn it off. First item can be `any` or `all` (default `any`)
 `settle_time` | True | int | 15 | v2.4.0 | Seconds the on/off state and brightness reported by the light must be stable before Lightwand trusts it. Some dimmers keep changing their value after a new command. Only affects confirmation and manual change detection, never whether a command is sent. `remember` also waits this long before it stores a change
 `circadian` | True | dict or false | | v2.6.0 | Circadian curve settings of this light, over the room's. `false`: the light never follows the room's curve by itself
+`toggle` | True | int | 3 | | ToggleLights only. Number of toggles for the default brightness
+`num_dim_steps` | True | int | 3 | | ToggleLights only. Number of dim steps of the bulb
 `toggle_speed` | True | float | 1 | v1.1.4 | Set time in seconds between each toggle. Supports sub second with 0.x
+`prewait_toggle` | True | float | 0 | | ToggleLights only. Seconds to wait before the first toggle
 ---
 
 ## 📦 Contributing  
