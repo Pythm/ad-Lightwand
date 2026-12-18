@@ -53,7 +53,6 @@ def resolve_light_config(spec: LightSpec, room: RoomOptions) -> LightConfig:
         settle_time = getattr(spec, 'settle_time', 15),
         hold_off_by_hand = room.hold_off_by_hand,
         circadian = (getattr(room, 'circadian', None), getattr(spec, 'circadian', None)),
-        hue_path = getattr(spec, 'hue_path', None),
     )
     if getattr(spec, 'toggle', None):
         config.toggle = spec.toggle

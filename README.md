@@ -402,6 +402,7 @@ Lightwand 2.6.0 and later can make the curve itself: brightness follows your day
 
 - **Brightness** rises when the room leaves night, stays at the day level, and winds down to the end level at `dimmed_by`.
 - **Colour temperature** is coolest at solar noon and warm at sunrise, at sunset and after sunset. Mornings start cooler than evenings end (`morning_cool`).
+- **Colour wheel** (optional, `color_wheel: true`): a colour light goes round the colour wheel instead, from a morning colour to an evening colour. See Colour wheel below.
 
 > [!IMPORTANT]
 > **A night mode is required.** The day of the curve starts when the room leaves a night mode. A room that never goes to night starts its day at the end of `wake_window`.
@@ -460,6 +461,7 @@ All keys are optional. The block of the room applies to every light in the room.
 | `max_step` | 10 | Largest brightness step of a refresh (1-10). On a steep part of the curve the refresh comes earlier |
 
 - Both kelvin keys: the colour follows the sun. One kelvin key: that colour temperature all day. None: brightness only.
+- The `color_` keys of the colour wheel are in the same block, see Colour wheel below.
 - Quote clock times (`'22:00:00'`).
 - A wrong value or an unknown key logs a WARNING, and the key keeps its default (or the room's value).
 - Without a sunrise and a sunset that day (polar night) the colour is warm, with the morning colour from the start of the day until the middle of the day. One WARNING is logged.
@@ -568,92 +570,119 @@ The same settings, winter and summer. The room leaves night at 06:30:
 - `dimrate` is not used with `state: circadian` (one WARNING).
 - If `orLater` or `fixed` pushes a `state: circadian` entry out of order, it is left out that day, with a WARNING.
 
-#### Colour round the wheel (`hue_path`)
-A fade between two stops goes in a straight line through the colour wheel. Red to blue then passes a pale pink in the middle. A `hue_path:` block on a light keeps the colour strong all day: the colour moves along the edge of the wheel instead.
+#### Colour wheel
+A fade between two stops goes in a straight line through the colour wheel: red to blue passes a pale pink in the middle. The colour wheel keeps the colour strong all day. The colour moves along the edge of the wheel, as a colour mode of the `circadian:` block next to the white curve.
+
+| | Brightness | White curve | Colour wheel |
+|---|---|---|---|
+| Day start (leaving night) | `brightness_start` | the morning colour temperature | `color_morning_start` |
+| Morning ends | after `ramp_up` | follows the sun | `color_morning_end` at `color_morning_until` |
+| Evening (`dimmed_by`), held at night | `brightness_end` | `kelvin_warm` | `color_evening_end` |
+| Switched on by | the block | `kelvin_warm` / `kelvin_cool` | `color_wheel: true` |
+
+`color_wheel: true` on a light (or on the room) is all you need: the defaults give a red morning that turns to blue in the evening, through magenta. Brightness still comes from the curve. Lights without the key keep the white curve or their own stops.
 
 ```yaml
+your_room_name:
+  module: lightwand
+  class: Room
+  circadian:                        # times, brightness and the white curve, as before
+    dimmed_by: '22:00:00'
+    kelvin_warm: 2200
+    kelvin_cool: 5000
   MQTTLights:
     - lights:
       - zigbee2mqtt/living_room_strip
-      hue_path:
-        start: 0               # degrees, as in the Home Assistant colour picker: red 0, yellow 60, green 120, cyan 180, blue 240, magenta 300
-        end: 240
-        direction: reverse     # forward (default): red, yellow, green, blue. reverse: red, magenta, purple, blue
-        # from: '06:30:00'     # optional. Default: when the room leaves night
-        # to: '22:00:00'       # optional. Default: dimmed_by
-      automations:
-        - state: circadian     # brightness still from the curve
+      circadian:
+        color_wheel: true           # every colour key at its default
+    - lights:
+      - zigbee2mqtt/living_room_ceiling   # keeps the white curve
 ```
+
+All keys are optional, in the room's block or a light's block (the light wins). Degrees are the hue of the Home Assistant colour picker: red 0, yellow 60, green 120, cyan 180, blue 240, magenta 300.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `start` | 0 | Colour at the start of the day, in degrees |
-| `end` | 240 | Colour at `to`, held through the night |
-| `direction` | `forward` | `forward`: the degrees go up. `reverse`: they go down. `start` equal to `end` is a full circle |
-| `offset` | 0 | Degrees added to the colour at the start (-360 to 360) |
-| `offset_end` | same as `offset` | Degrees added at the end. The offset changes evenly in between |
-| `from` | start of the day | When the colour leaves `start`. Clock or sun time. Not used with a morning |
-| `to` | `dimmed_by` | When the colour reaches `end`. Clock or sun time |
-| `morning_start` | not set | Colour when the room leaves night, in degrees. Needs `morning_end` |
-| `morning_end` | not set | Colour the morning ends at, in degrees |
-| `morning_until` | `'sunrise + 01:00:00'` | When the morning ends. Clock or sun time |
-| `morning_until_orLater` | `'11:00:00'` | The morning never ends earlier than this |
-| `meet_speed` | 1 | Degrees per second from the morning colour to the day path |
+| `color_wheel` | false | true: the colour goes round the wheel instead of the white curve |
+| `color_morning_start` | 20 | Colour when the room leaves night |
+| `color_morning_end` | 0 | Colour the morning arrives at. The day path starts here |
+| `color_morning_until` | `'sunrise + 01:00:00'` | When the morning colour is reached. Clock or sun time |
+| `color_morning_until_orLater` | `'11:00:00'` | The morning never ends earlier than this |
+| `color_evening_end` | 240 | Colour at `dimmed_by`, held through the night |
+| `color_direction` | `reverse` | `reverse`: the degrees go down (red, magenta, blue). `forward`: up (red, yellow, green, blue) |
+| `color_offset` | 0 | Degrees this light is from the shared path after the morning (-360 to 360) |
+| `color_offset_end` | same as `color_offset` | The offset at `dimmed_by`. It changes evenly in between |
+| `color_morning_offset` | 0 | Degrees this light is from the shared path during the morning |
+| `color_speed` | 1 | Degrees per second when lights close up, move apart or cross the red / pink border |
 
-- The colour moves at an even pace for the eye. It does not rush through orange and hang in yellow-green.
-- Brightness comes from the curve, as for any light. There is no brightness correction per colour: blue can look darker than yellow at the same brightness.
-- `hue_path` takes the place of the colour temperature for that light. Modes and stops with their own colour win, as before. `offset` in a mode still changes the brightness.
-- Night: the light holds the `end` colour. When the room leaves night, a light that is on changes to the `start` colour over `join_transition`.
-- `start` and `end` are taken round the circle: 360 is 0, -120 is 240.
-- Sun times in `from` or `to` on a day without a sunrise or sunset: the path runs from the start of the day to `dimmed_by`. One WARNING is logged.
+The day of a colour wheel light:
+1. **Morning.** When the room leaves night (the start of the day, as for the brightness), the colour starts at `color_morning_start` and moves to `color_morning_end`. It gets there at the later of `color_morning_until` and `color_morning_until_orLater`.
+2. **Day path.** From `color_morning_end` to `color_evening_end` at `dimmed_by`, at an even pace for the eye. It does not rush through orange and hang in yellow-green.
+3. **Night.** The evening colour is held. When the room leaves night, a light that is on changes to the morning colour over `join_transition`.
+
+- The morning and the day path both go in `color_direction`. Pick colours so that the way in that direction is the one you want: with `reverse`, a morning from 0 to 40 goes almost all the way round (0, 300, 200, 100, 40).
+- The same colour at both ends of a part holds that colour (no turn).
+- The day path follows the clock, not the room: two rooms with the same settings show the same colour after the morning, even if they left night at different times.
+- `send_color: false` turns the colour off: brightness only.
+- Modes and stops with their own colour win, as before. `offset` in a mode still changes the brightness.
 - A light that can not show a colour gets only the brightness, with one WARNING. A plug gets a plain on, as before.
-- A wrong value or an unknown key logs a WARNING, and the key keeps its default. `hue_path` without a `state: circadian` logs a WARNING.
-
-**A morning of its own.** With `morning_start` and `morning_end` the day has three parts:
-1. **Morning.** When the room leaves night (the start of the day, as for the brightness), the colour starts at `morning_start` and moves to `morning_end` in `direction`. It gets there at `morning_until`.
-2. **Meeting point.** Then the colour moves at `meet_speed` degrees per second in `direction` to `start`. A light with an `offset` goes on, at the same speed, by the offset to `start + offset`. With 1 degree per second, a gap of 40 degrees takes 40 seconds.
-3. **Day path.** From there to `end` (plus `offset_end`) at `to`, held through the night, as above.
-
-- Each light has its own morning colours. The meeting point and the day path are shared by lights with the same `start`, `end` and `direction`.
-- The morning has no offset. The offset counts from the meeting point on.
-- A room that leaves night after `morning_until` has no morning: the meeting starts at once, from `morning_end`.
-- A room that leaves night after `wake_window` counts its day from the end of the window, as the brightness does. The light can then come on on the day path.
-- Only one of `morning_start` and `morning_end`: one WARNING, and no morning. `from` is not used with a morning (one WARNING).
-- Without the morning keys nothing changes.
+- A wrong value or an unknown key logs a WARNING, and the key keeps its default.
 - After a restart the light takes the place the clock gives it at the next event.
 
-**Two lights that look good together.** Give the second light the same path and an `offset`. The rooms do not need to talk to each other: the same numbers and the same clock give matching colours.
+**The red / pink border.** Red next to pink or magenta clashes. The hues from 340 to 360 are a border zone:
+- While the shared path (the path without any offset) is in the zone, every light has offset 0, and the path crosses the zone at `color_speed`.
+- Before the zone a light with an offset closes up at `color_speed`, so that it is on the shared path when the path enters the zone. After the zone it moves out again at the same speed.
+- When the morning ends in the zone (the default: `color_morning_end` 0, `reverse`), each light goes from its morning colour to the end of the zone (340). They all arrive at the same moment, each at its own speed. A light with an offset then moves out to it.
+- It works the same with `forward`: the lights close up before 340, cross 340 to 0 together, then move apart.
+
+**Two lights that look good together.** Give the second light an offset. The rooms do not need to talk to each other.
 
 ```yaml
   MQTTLights:
     - lights:
       - zigbee2mqtt/living_room_strip
-      hue_path:
-        morning_start: 20      # its own morning: orange-red ...
-        morning_end: 0         # ... to red
-        start: 340             # meeting point
-        end: 240
-        direction: reverse
-      automations:
-        - state: circadian
+      circadian:
+        color_wheel: true                # 20 in the morning, 0 at the end of it, then 340 ... 240
     - lights:
-      - zigbee2mqtt/tv_corner_strip      # in the room next door
-      hue_path:
-        morning_start: 10
-        morning_end: 355
-        start: 340             # the same day path ...
-        end: 240
-        direction: reverse
-        offset: -40            # ... 40 degrees on: 300 after the meeting point, 200 at dimmed_by
-      automations:
-        - state: circadian
+      - zigbee2mqtt/tv_corner_strip      # may be in the room next door
+      circadian:
+        color_wheel: true
+        color_morning_offset: -10        # 10 in the morning, 350 at the end of it
+        color_offset: -40                # after the morning 40 degrees on: 300 ... 200
 ```
 
-- `offset` is added in degrees, with its sign. With `direction: reverse` a negative offset is ahead of the other light on its way.
-- `offset_end` lets the offset change through the day, for example to 0 for the same colour at `dimmed_by`.
-- To try other looks, change only `offset`: 15 to 40 gives calm neighbours, 120 a lively three-colour look, 180 opposite colours.
-- The degrees are the hue of the Home Assistant colour picker, so you can try a colour there first.
-- Without a morning, two rooms that leave night at different times can be a few degrees apart in the morning. Set the same `from:` on both, or give both a morning: the day path then starts at the meeting point for both.
+A winter day, sunrise 09:15, leaving night at 07:00:
+
+| Time | living_room_strip | tv_corner_strip |
+|---|---|---|
+| 07:00 | 20 | 10 |
+| 11:00 (end of the morning) | 0 | 350 |
+| 11:00:20 | 340 | 340 |
+| 11:01 | 340 | 300 |
+| 22:00 and the night | 240 | 200 |
+
+- To try other looks, change only `color_offset`: 15 to 40 gives calm neighbours, 120 a lively three-colour look, 180 opposite colours.
+- With `reverse` a negative offset is ahead of the other light on its way.
+- `color_offset_end: 0` gives both lights the same colour at `dimmed_by`.
+
+**Preview.** `tools/lightwand_preview.py` plays one room's colour wheel on the real lights through Home Assistant: a whole day in a few minutes, or one full turn of the wheel (`--circle`) to see how two lights look together all round. It reads your AppDaemon config and needs a Home Assistant token in the environment variable `HA_TOKEN` (it is never stored).
+
+```bash
+export HA_TOKEN=your_long_lived_token
+python3 tools/lightwand_preview.py --ha-url http://homeassistant.local:8123 \
+    --config /path/to/apps/lightwand.yaml --room your_room_name \
+    --entity zigbee2mqtt/living_room_strip=light.living_room_strip \
+    --entity zigbee2mqtt/tv_corner_strip=light.tv_corner_strip \
+    --minutes 3 --sunrise 09:15 --sunset 15:30 --reset
+```
+
+- `--entity` gives the Home Assistant entity of a Zigbee2MQTT topic. `--light light.x` plays only that light (without `--config`: the default look).
+- `--minutes` (default 3) is the length of the day. The moments the colour moves at `color_speed` are played in real time.
+- `--circle` plays one full turn. `--brightness N` uses a fixed brightness instead of the curve.
+- `--wake`, `--sunrise`, `--sunset` set the day that is played (default 07:00, 08:00, 16:00).
+- `--dry` prints what would be sent and sends nothing.
+- While it runs Lightwand sees the lights changed by hand: with `take_manual_control` they are locked afterwards. `--reset` sends the mode `reset_<room>` at the end; or change the mode yourself.
+- It needs Python 3 and PyYAML for a YAML config (`pip install pyyaml`).
 
 #### Start of the day
 The day starts when the room leaves a night mode for any mode except another night mode, `off` or `away`. That can be a mode event, the room's `selector_input`, or a bed that is exited.
@@ -1376,7 +1405,6 @@ key | optional | type | default | introduced in | description
 `keep_on_conditions` | True | list | | v2.4.0 | Keeps the light on when met, even if the lux constraint would turn it off. First item can be `any` or `all` (default `any`)
 `settle_time` | True | int | 15 | v2.4.0 | Seconds the on/off state and brightness reported by the light must be stable before Lightwand trusts it. Some dimmers keep changing their value after a new command. Only affects confirmation and manual change detection, never whether a command is sent. `remember` also waits this long before it stores a change
 `circadian` | True | dict or false | | v2.6.0 | Circadian curve settings of this light, over the room's. `false`: the light never follows the room's curve by itself
-`hue_path` | True | dict | | v2.6.0 | The colour of the curve goes round the colour wheel instead of following the colour temperature. See Circadian lighting
 `toggle_speed` | True | float | 1 | v1.1.4 | Set time in seconds between each toggle. Supports sub second with 0.x
 ---
 

@@ -145,8 +145,6 @@ class LightSpec:
     # Circadian curve: the settings of this light (a list of keys). False: the light never follows the
     # curve of the room by itself.
     circadian: Any = None
-    # Circadian curve: the colour goes round the colour wheel instead of following the colour temperature
-    hue_path: Any = None
     # ToggleLights only. Set by the room, not read from the light dict by the builder.
     toggle: Optional[int] = None
     num_dim_steps: Optional[int] = None
@@ -194,7 +192,6 @@ class LightConfig:
     settle_time: int = 15
     hold_off_by_hand: bool = False        # from the room (bedroom), not an option of the light
     circadian: Optional[tuple] = None     # ('circadian' block of the room, 'circadian' of the light)
-    hue_path: Any = None                  # the 'hue_path' block of the light, as written
     # ToggleLights only
     toggle: Optional[int] = None
     num_dim_steps: int = 3

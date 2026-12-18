@@ -2,8 +2,8 @@
 
 Brightness follows the person: it rises from the anchor (the start of the day), stays at the day level and
 winds down to 'dimmed_by'. Colour temperature follows the sun: coolest at solar noon, warm at sunrise and
-sunset and after sunset, with a floor in the morning ('morning_cool'). A light with a 'hue_path' gets a colour
-that goes round the colour wheel from the start of the day to 'dimmed_by' instead.
+sunset and after sunset, with a floor in the morning ('morning_cool'). With 'color_wheel' the colour goes round
+the colour wheel instead: a morning, then the day path to 'dimmed_by'.
 
 Times are seconds since midnight, local clock, of the day the curve is for. """
 
@@ -35,6 +35,19 @@ DEFAULTS = {
     'interval': 300,
     'tick_transition': 20,
     'max_step': 10,
+    # The colour wheel: the colour goes round the wheel instead of the white curve. Degrees as in the Home
+    # Assistant colour picker (red 0, yellow 60, green 120, cyan 180, blue 240, magenta 300)
+    'color_wheel': False,
+    'color_morning_start': 20,                  # when the day starts
+    'color_morning_end': 0,                     # reached at the end of the morning ...
+    'color_morning_until': 'sunrise + 01:00:00',
+    'color_morning_until_orLater': '11:00:00',  # ... never earlier than this
+    'color_evening_end': 240,                   # reached at dimmed_by, held through the night
+    'color_direction': 'reverse',               # reverse: red, magenta, blue. forward: red, yellow, green, blue
+    'color_offset': 0,                          # degrees from the shared path after the morning ...
+    'color_offset_end': None,                   # ... and at dimmed_by. None: the same as color_offset
+    'color_morning_offset': 0,                  # degrees from the shared path in the morning
+    'color_speed': 1,                           # degrees per second through the border zone and between offsets
 }
 ROOM_ONLY_KEYS = ('wake_window',)
 # A tick may not change the brightness by more than the manual control threshold (lightwand_lights.py)
@@ -91,6 +104,16 @@ def _number(low, high, whole: bool = False) -> Callable:
 def _kelvin(value):
     return None if value is None else _number(1000, 25000)(value)
 
+def _hue_degrees(value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"not a number: {value!r}")
+    return value % 360
+
+def _direction(value) -> str:
+    if not isinstance(value, str) or value.strip().lower() not in ('forward', 'reverse'):
+        raise ValueError(f"must be forward or reverse: {value!r}")
+    return value.strip().lower()
+
 def _bool(value) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"not true / false: {value!r}")
@@ -115,6 +138,17 @@ _PARSERS = {
     'interval': _number(0, 86400, whole = True),
     'tick_transition': _number(0, 3600),
     'max_step': _number(1, MAX_STEP_LIMIT, whole = True),
+    'color_wheel': _bool,
+    'color_morning_start': _hue_degrees,
+    'color_morning_end': _hue_degrees,
+    'color_morning_until': _clock_or_sun,
+    'color_morning_until_orLater': _clock_or_sun,
+    'color_evening_end': _hue_degrees,
+    'color_direction': _direction,
+    'color_offset': _number(-360, 360),
+    'color_offset_end': lambda value: None if value is None else _number(-360, 360)(value),
+    'color_morning_offset': _number(-360, 360),
+    'color_speed': _number(0.01, 360),
 }
 
 @dataclass(frozen = True)
@@ -139,6 +173,17 @@ class Settings:
     interval: int
     tick_transition: float
     max_step: int
+    color_wheel: bool = False
+    color_morning_start: float = 20
+    color_morning_end: float = 0
+    color_morning_until: Any = 'sunrise + 01:00:00'     # seconds, or a sunrise / sunset relative text
+    color_morning_until_orLater: Any = 11 * 3600.0
+    color_evening_end: float = 240
+    color_direction: str = 'reverse'
+    color_offset: float = 0
+    color_offset_end: float = 0
+    color_morning_offset: float = 0
+    color_speed: float = 1
 
     @property
     def has_colour(self) -> bool:
@@ -169,6 +214,8 @@ def resolve_settings(room_block = None, light_block = None) -> Tuple[Settings, L
                 values[key] = _PARSERS[key](value)
             except (TypeError, ValueError) as e:
                 problems.append((where, f"Not able to use '{key}: {value}' in 'circadian' ({e}). The default is used."))
+    if values['color_offset_end'] is None:
+        values['color_offset_end'] = values['color_offset']
     return Settings(**values), problems
 
 
@@ -601,7 +648,7 @@ def glide_number(a: float, b: float, x: float) -> float:
     return a + (b - a) * max(0.0, min(1.0, x))
 
 
-# ---- Colour round the wheel ('hue_path' of a light)
+# ---- The edge of the colour wheel
 # Degrees are the hue of HSV on the edge of sRGB (full saturation), the scale of the Home Assistant colour
 # picker: red 0, yellow 60, green 120, cyan 180, blue 240, magenta 300. The colour moves at an even pace in
 # Oklab hue (Bjorn Ottosson 2020), the hue as the eye sees it, so it does not rush through orange and hang
@@ -677,209 +724,194 @@ def rim_xy(hue: float) -> Tuple[float, float]:
     X, Y, Z = (sum(m * c for m, c in zip(row, linear)) for row in _RGB_TO_XYZ)
     return X / (X + Y + Z), Y / (X + Y + Z)
 
-def _hue_degrees(value) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"not a number: {value!r}")
-    return value % 360
+# ---- The colour wheel ('color_wheel' in the circadian block)
+# The shared path of the day: from the start of the day 'color_morning_start' -> 'color_morning_end', reached at
+# the end of the morning; then 'color_morning_end' -> 'color_evening_end' at 'dimmed_by', held through the night.
+# A light adds its offset: 'color_morning_offset' in the morning, then 'color_offset' (to 'color_offset_end').
+# Border rule: red next to pink clashes. While the shared path is in WHEEL_ZONE every offset is 0, and the shared
+# path crosses the zone at 'color_speed' degrees per second. Before the zone an offset closes up at that speed,
+# after it it opens again. Everything is a function of the settings, the clock and the start of the day, so two
+# lights with the same settings in two rooms work out the same colours by themselves.
+WHEEL_ZONE = (340.0, 360.0)
 
-def _direction(value) -> str:
-    if not isinstance(value, str) or value.strip().lower() not in ('forward', 'reverse'):
-        raise ValueError(f"must be forward or reverse: {value!r}")
-    return value.strip().lower()
+def wheel_in_zone(hue: float) -> bool:
+    """ True for a hue in the red / pink border zone, 340 to 360 (0 included). """
 
-HUE_PATH_DEFAULTS = {
-    'start': 0,
-    'end': 240,
-    'direction': 'forward',
-    'offset': 0,
-    'offset_end': None,         # None: the same as 'offset'
-    'from': None,               # None: the start of the day of the room
-    'to': None,                 # None: 'dimmed_by'
-    'morning_start': None,      # the morning colours. Both or none
-    'morning_end': None,
-    'morning_until': 'sunrise + 01:00:00',      # the morning ends ...
-    'morning_until_orLater': 11 * 3600.0,       # ... never earlier than this
-    'meet_speed': 1,            # degrees per second from the morning colour to the day path
-}
-_HUE_PATH_PARSERS = {
-    'start': _hue_degrees,
-    'end': _hue_degrees,
-    'direction': _direction,
-    'offset': _number(-360, 360),
-    'offset_end': _number(-360, 360),
-    'from': _clock_or_sun,
-    'to': _clock_or_sun,
-    'morning_start': _hue_degrees,
-    'morning_end': _hue_degrees,
-    'morning_until': _clock_or_sun,
-    'morning_until_orLater': _clock_or_sun,
-    'meet_speed': _number(0.01, 360),
-}
+    h = float(hue) % 360
+    return h >= WHEEL_ZONE[0] - 1e-9 or h <= 1e-9
 
-@dataclass(frozen = True)
-class HuePath:
-    """ The 'hue_path' of a light. Hues in HSV degrees, times in seconds or as a sun time text. """
-
-    start: float
-    end: float
-    direction: str              # 'forward': the hue goes up, 'reverse': down
-    offset: float               # added to the hue at the start ...
-    offset_end: float           # ... and this at the end, in a straight line between
-    begin: Any = None           # 'from'. None: the start of the day
-    finish: Any = None          # 'to'. None: 'dimmed_by'
-    # The morning: from the start of the day the colour goes from morning_start to morning_end, reached at
-    # morning_until (never earlier than morning_until_orLater). Then the meeting: at meet_speed degrees per
-    # second to the day path. None: no morning, the day path starts at the start of the day
-    morning_start: Optional[float] = None
-    morning_end: Optional[float] = None
-    morning_until: Any = 'sunrise + 01:00:00'
-    morning_until_orLater: Any = 11 * 3600.0
-    meet_speed: float = 1
-
-    @property
-    def has_morning(self) -> bool:
-        return self.morning_start is not None and self.morning_end is not None
-
-def resolve_hue_path(block) -> Tuple[Optional[HuePath], List[str]]:
-    """ The 'hue_path' block of a light. Returns (path, [text]): None without a block, one text per bad or
-    unknown key. A bad value leaves the key at its default. """
-
-    if block is None:
-        return None, []
-    if not isinstance(block, dict):
-        return None, [f"'hue_path' must be a list of keys, got {block!r}. It is not used."]
-    values = dict(HUE_PATH_DEFAULTS)
-    problems: List[str] = []
-    for key, value in block.items():
-        if key not in _HUE_PATH_PARSERS:
-            problems.append(f"Unknown key '{key}' in 'hue_path' is ignored.")
-            continue
-        try:
-            values[key] = _HUE_PATH_PARSERS[key](value)
-        except (TypeError, ValueError) as e:
-            problems.append(f"Not able to use '{key}: {value}' in 'hue_path' ({e}). The default is used.")
-    if values['offset_end'] is None:
-        values['offset_end'] = values['offset']
-    if (values['morning_start'] is None) != (values['morning_end'] is None):
-        problems.append("'hue_path' needs both 'morning_start' and 'morning_end' for a morning. There is no morning.")
-        values['morning_start'] = values['morning_end'] = None
-    if values['morning_start'] is not None and values['from'] is not None:
-        problems.append("'from' in 'hue_path' is not used with 'morning_start' and 'morning_end': the day path starts "
-                        "after the morning.")
-        values['from'] = None
-    return HuePath(
-        values['start'], values['end'], values['direction'], values['offset'], values['offset_end'],
-        values['from'], values['to'],
-        morning_start = values['morning_start'], morning_end = values['morning_end'],
-        morning_until = values['morning_until'], morning_until_orLater = values['morning_until_orLater'],
-        meet_speed = values['meet_speed'],
-    ), problems
-
-def _path_lead(path: HuePath, p: float) -> float:
-    """ The HSV hue of the path at share *p*, before the offset. """
-
-    if p <= 0:
-        return path.start
-    if p >= 1:
-        return path.end
-    ok = _rim_unwrapped(path.start)
-    gap = 360.0 if path.start == path.end else (_rim_unwrapped(path.end) - ok) % 360
-    length = gap
-    if path.direction == 'reverse':
-        length = -(360.0 if path.start == path.end else 360.0 - gap)
-    return rim_hue_from_oklab(ok + length * p)
-
-def hue_path_hue(path: HuePath, p: float) -> float:
-    """ The HSV hue (0..360) of *path* at share *p* (0..1) of its way, with the offset. """
-
-    p = max(0.0, min(1.0, float(p)))
-    hue = _path_lead(path, p)
-    hue = hue + path.offset + (path.offset_end - path.offset) * p
-    return hue % 360
-
-def hue_path_xy(path: HuePath, p: float) -> Tuple[float, float]:
-    """ CIE xy of *path* at share *p* (0..1) of its way. """
-
-    return rim_xy(hue_path_hue(path, p))
-
-def hue_path_share(t: float, anchor: Optional[float], begin: Optional[float], finish: float) -> float:
-    """ How far along its way the path is at *t*, 0..1. *anchor*: the start of the day; None or later than
-    *t*: the night hold, the end colour (1). *begin*: 'from' today, None: the anchor. *finish*: 'to' today. """
-
-    if anchor is None or t < anchor:
-        return 1.0
-    start = anchor if begin is None else begin
-    if finish <= start:
-        return 1.0 if t >= start else 0.0
-    return max(0.0, min(1.0, (t - start) / (finish - start)))
-
-def hue_morning_until(until: Optional[float], or_later: Optional[float]) -> Optional[float]:
-    """ When the morning of a 'hue_path' ends today: 'morning_until', never earlier than
-    'morning_until_orLater'. None of them known today (no sun): None. """
+def wheel_morning_until(until: Optional[float], or_later: Optional[float]) -> Optional[float]:
+    """ When the morning ends today: 'color_morning_until', never earlier than 'color_morning_until_orLater'.
+    None of them known today (no sun): None. """
 
     known = [t for t in (until, or_later) if t is not None]
     return max(known) if known else None
 
-def _morning_hue(path: HuePath, m: float) -> float:
-    """ The HSV hue of the morning at share *m* (0..1): from morning_start to morning_end in the direction of
-    the path, at an even Oklab pace. Without an offset. The same two colours: that colour all morning. """
+def _zone_spans(a: float, length: float, forward: bool) -> List[Tuple[float, float]]:
+    """ [(from, to)] degrees along the way from hue *a* (*length* degrees in the direction) that lie in the zone. """
 
-    if path.morning_start == path.morning_end:
-        return path.morning_start
-    morning = HuePath(path.morning_start, path.morning_end, path.direction, 0, 0)
-    return hue_path_hue(morning, m)
+    first = (340.0 - a) % 360 if forward else a % 360
+    spans = []
+    for k in (-1, 0, 1):
+        low, high = max(0.0, first + 360 * k), min(length, first + 360 * k + 20)
+        if high - low > 1e-9:
+            spans.append((low, high))
+    return spans
 
-def _meeting(path: HuePath, p: float) -> Tuple[float, float, float]:
-    """ (lead hue of the day path at share *p*, its offset, degrees from morning_end to that lead hue in the
-    direction of the path). """
+def _arc_hue(a: float, u: float, forward: bool) -> float:
+    return (a + u) % 360 if forward else (a - u) % 360
 
-    lead = _path_lead(path, p)
-    off = path.offset + (path.offset_end - path.offset) * p
-    if path.direction == 'reverse':
-        leg = (path.morning_end - lead) % 360
-    else:
-        leg = (lead - path.morning_end) % 360
-    return lead, off, leg
+def _oklab_arc(h0: float, h1: float, forward: bool) -> float:
+    """ Oklab degrees from hue *h0* to hue *h1* in the direction (less than one turn). """
 
-def hue_path_hue_at(path: HuePath, t: float, anchor: Optional[float], begin: Optional[float], finish: float,
-                    until: Optional[float] = None) -> float:
-    """ The HSV hue (0..360) of *path* at *t*. *anchor*, *begin*, *finish*: as hue_path_share. *until*: when the
-    morning ends today (hue_morning_until). A path without a morning, or *until* None: the day path from the
-    anchor (or 'from') to 'to'. With a morning the day has three parts:
-    - morning: from the anchor the colour goes from morning_start to morning_end, reached at *until*;
-    - meeting: from *until* (or the anchor, when that is later) the colour moves at meet_speed degrees per
-      second in the direction of the path to the day path, then by the offset (its own sign) to its place;
-    - day path: from the start of the meeting to 'to', with the offset, as without a morning.
-    Before the anchor: the night hold, the end colour. """
+    return ((_rim_unwrapped(h1) - _rim_unwrapped(h0)) if forward else (_rim_unwrapped(h0) - _rim_unwrapped(h1))) % 360
 
-    if until is None or not path.has_morning:
-        return hue_path_hue(path, hue_path_share(t, anchor, begin, finish))
-    if anchor is None or t < anchor:
-        return hue_path_hue(path, 1.0)
+def _wheel_pieces(a: float, b: float, forward: bool, t0: float, t1: float, speed: float) -> List[tuple]:
+    """ The way from hue *a* to hue *b* between *t0* and *t1*: [(start, end, from, to, kind)], from / to in degrees
+    along the way. kind 'zone': at *speed* through the border zone; 'slow': at an even Oklab pace in the time
+    that is left; 'even': even degrees (the time is too short for the zone speed); 'hold'. Equal hues: no way. """
+
+    length = ((b - a) if forward else (a - b)) % 360
+    if length <= 1e-9 or t1 <= t0:
+        return []
+    zones = _zone_spans(a, length, forward)
+    zone_len = sum(b - a for a, b in zones)
+    cuts = sorted({0.0, length} | {u for span in zones for u in span})
+    parts = [
+        (u0, u1, any(z0 - 1e-9 <= u0 and u1 <= z1 + 1e-9 for z0, z1 in zones))
+        for u0, u1 in zip(cuts, cuts[1:]) if u1 - u0 > 1e-12
+    ]
+    span, zone_time = t1 - t0, zone_len / speed
+    slow_ok = sum(_oklab_arc(_arc_hue(a, u0, forward), _arc_hue(a, u1, forward), forward)
+                  for u0, u1, zone in parts if not zone)
+    pieces, t = [], t0
+    if zone_time >= span:
+        for u0, u1, zone in parts:
+            end = t + span * (u1 - u0) / length
+            pieces.append((t, end, u0, u1, 'zone' if zone else 'even'))
+            t = end
+        return pieces
+    rest = span - zone_time
+    for u0, u1, zone in parts:
+        if zone:
+            end = t + (u1 - u0) / speed
+            pieces.append((t, end, u0, u1, 'zone'))
+        else:
+            ok = _oklab_arc(_arc_hue(a, u0, forward), _arc_hue(a, u1, forward), forward)
+            end = t + (rest * ok / slow_ok if slow_ok > 0 else 0.0)
+            pieces.append((t, end, u0, u1, 'slow'))
+        t = end
+    if t < t1:
+        pieces.append((t, t1, length, length, 'hold'))
+    return pieces
+
+def _wheel_plan(cfg: Settings, anchor: float, until: float, finish: float) -> Tuple[list, list]:
+    """ ([(start, end, from hue, to hue, pieces)] of the parts of the day, [(zone start, zone end, at the start of
+    a part)]). The morning only when the day starts before *until*. """
+
+    forward = cfg.color_direction == 'forward'
+    parts = []
+    if anchor < until:
+        parts.append((anchor, until, cfg.color_morning_start, cfg.color_morning_end))
+    parts.append((until, max(until, finish), cfg.color_morning_end, cfg.color_evening_end))
+    plan, crossings = [], []
+    for t0, t1, a, b in parts:
+        pieces = _wheel_pieces(a, b, forward, t0, t1, cfg.color_speed)
+        plan.append((t0, t1, a, b, pieces))
+        for start, end, _, _, kind in pieces:
+            if kind == 'zone' and end > start:
+                crossings.append((start, end, abs(start - t0) < 1e-9))
+    return plan, crossings
+
+def _shared_at(cfg: Settings, plan: list, t: float) -> float:
+    forward = cfg.color_direction == 'forward'
+    for t0, t1, a, b, pieces in reversed(plan):
+        if t < t0:
+            continue
+        for start, end, u0, u1, kind in pieces:
+            if t < end or kind == 'hold':
+                x = 0.0 if end <= start else max(0.0, min(1.0, (t - start) / (end - start)))
+                if kind == 'slow':
+                    h0, h1 = _arc_hue(a, u0, forward), _arc_hue(a, u1, forward)
+                    ok = _oklab_arc(h0, h1, forward) * x
+                    return rim_hue_from_oklab(_rim_unwrapped(h0) + (ok if forward else -ok))
+                return _arc_hue(a, u0 + (u1 - u0) * x, forward)
+        return b % 360
+    return plan[0][2] % 360
+
+def _wheel_offset(cfg: Settings, crossings: list, t: float, shared: float, until: float, finish: float) -> float:
+    """ The offset of the light at *t* on top of the shared hue, with the border rule. """
+
+    speed = cfg.color_speed
+    morning_offset = cfg.color_morning_offset
     if t < until:
-        return _morning_hue(path, (t - anchor) / (until - anchor))
-    meet = max(anchor, until)
-    p = hue_path_share(t, meet, None, finish)
-    lead, off, leg = _meeting(path, p)
-    done = path.meet_speed * (t - meet)
-    sign = -1 if path.direction == 'reverse' else 1
-    if done < leg:
-        return (path.morning_end + sign * done) % 360
-    if done < leg + abs(off):
-        return (lead + math.copysign(done - leg, off)) % 360
-    return hue_path_hue(path, p)
+        wanted = morning_offset
+    else:
+        p = 1.0 if finish <= until else max(0.0, min(1.0, (t - until) / (finish - until)))
+        target = cfg.color_offset + (cfg.color_offset_end - cfg.color_offset) * p
+        reach = speed * (t - until)
+        # From the morning offset to the offset of the day at 'color_speed'
+        wanted = morning_offset + max(-reach, min(reach, target - morning_offset))
+    bound = math.inf
+    for t_in, t_out, at_start in crossings:
+        if t_in <= t <= t_out:
+            if at_start:
+                # The zone starts where a part of the day starts (the morning ends at red): each light goes from
+                # where it is to the end of the zone, and all arrive with the shared path
+                return morning_offset * (1 - (t - t_in) / (t_out - t_in))
+            return 0.0
+        if t < t_in:
+            if not at_start:
+                bound = min(bound, speed * (t_in - t))
+        else:
+            bound = min(bound, speed * (t - t_out))
+    if wheel_in_zone(shared):
+        return 0.0
+    return math.copysign(min(abs(wanted), bound), wanted)
 
-def hue_meeting_end(path: HuePath, meet: float, finish: float) -> float:
-    """ When the meeting that starts at *meet* has reached the day path (seconds since midnight). """
+def wheel_hue(cfg: Settings, t: float, anchor: Optional[float], until: Optional[float], finish: float,
+              shared: bool = False) -> float:
+    """ The HSV hue (0..360) of a colour wheel light at *t*. *anchor*: the start of the day (None or later than
+    *t*: the night hold, the evening colour). *until*: when the morning ends today (wheel_morning_until; None:
+    no morning). *finish*: 'dimmed_by'. *shared*: the shared path, without the offset of the light. """
 
-    t = meet
-    for _ in range(30):
-        _, off, leg = _meeting(path, hue_path_share(t, meet, None, finish))
-        later = meet + (leg + abs(off)) / path.meet_speed
-        if abs(later - t) < 0.01:
-            return later
-        t = later
-    return t
+    evening = cfg.color_evening_end
+    if anchor is None or t < anchor:
+        if shared:
+            return evening % 360
+        return evening % 360 if wheel_in_zone(evening) else (evening + cfg.color_offset_end) % 360
+    if until is None:
+        until = anchor
+    plan, crossings = _wheel_plan(cfg, anchor, until, finish)
+    hue = _shared_at(cfg, plan, t)
+    if shared:
+        return hue
+    return (hue + _wheel_offset(cfg, crossings, t, hue, until, finish)) % 360
+
+def wheel_windows(cfg: Settings, anchor: Optional[float], until: Optional[float], finish: float) -> List[Tuple[float, float]]:
+    """ [(start, end)] of the times the colour of a light moves at 'color_speed' (through the border zone, closing
+    up before it, opening after it, from the morning offset to the offset of the day), merged and in order. """
+
+    if anchor is None:
+        return []
+    if until is None:
+        until = anchor
+    _, crossings = _wheel_plan(cfg, anchor, until, finish)
+    speed = cfg.color_speed
+    widest = max(abs(cfg.color_offset), abs(cfg.color_offset_end), abs(cfg.color_morning_offset))
+    windows = []
+    for t_in, t_out, at_start in crossings:
+        windows.append((t_in - (0.0 if at_start else widest / speed), t_out + widest / speed))
+    meeting = max(abs(cfg.color_offset - cfg.color_morning_offset), abs(cfg.color_offset_end - cfg.color_morning_offset))
+    if meeting > 0:
+        windows.append((until, until + meeting / speed))
+    merged: List[Tuple[float, float]] = []
+    for start, end in sorted(w for w in windows if w[1] > w[0]):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 # ---- Ticks
