@@ -562,9 +562,67 @@ The same settings, winter and summer. The room leaves night at 06:30:
 - In `Lights` and `IKEALights` write Home Assistant keys (`color_temp_kelvin`, `xy_color`, `rgb_color`, `hs_color`). In the MQTT lists write Zigbee2MQTT keys (`color_temp` in mired, `color`).
 - Colour temperature glides in mired. xy, RGB and hue / saturation glide through CIE u'v'. A brightness glides in a straight line.
 - `glide: hue` on an entry takes the way round the colour wheel to the next stop. Both stops need a colour (xy, RGB or hue / saturation).
+- With `glide: hue` the shorter way round is taken. Add `direction: forward` (the hue goes up: red, yellow, green, blue) or `direction: reverse` (the hue goes down: red, magenta, blue) to choose the way. `direction` without `glide: hue` logs a WARNING.
+- A stop with a colour that is stronger than the colour wheel (like red `0.7006, 0.2993`) is reached without a jump at the end of a `glide: hue`.
 - `effect`, `gradient`, `gradient_scene`, `rgbw_color`, `rgbww_color`, `white`, `color_name`, `brightness_pct`, `brightness_step` and `brightness_step_pct` are sent as written and do not glide. One WARNING is logged. A light with an effect gets no refreshes.
 - `dimrate` is not used with `state: circadian` (one WARNING).
 - If `orLater` or `fixed` pushes a `state: circadian` entry out of order, it is left out that day, with a WARNING.
+
+#### Colour round the wheel (`hue_path`)
+A fade between two stops goes in a straight line through the colour wheel. Red to blue then passes a pale pink in the middle. A `hue_path:` block on a light keeps the colour strong all day: the colour moves along the edge of the wheel instead.
+
+```yaml
+  MQTTLights:
+    - lights:
+      - zigbee2mqtt/living_room_strip
+      hue_path:
+        start: 0               # degrees, as in the Home Assistant colour picker: red 0, yellow 60, green 120, cyan 180, blue 240, magenta 300
+        end: 240
+        direction: reverse     # forward (default): red, yellow, green, blue. reverse: red, magenta, purple, blue
+        # from: '06:30:00'     # optional. Default: when the room leaves night
+        # to: '22:00:00'       # optional. Default: dimmed_by
+      automations:
+        - state: circadian     # brightness still from the curve
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `start` | 0 | Colour at the start of the day, in degrees |
+| `end` | 240 | Colour at `to`, held through the night |
+| `direction` | `forward` | `forward`: the degrees go up. `reverse`: they go down. `start` equal to `end` is a full circle |
+| `offset` | 0 | Degrees added to the colour at the start (-360 to 360) |
+| `offset_end` | same as `offset` | Degrees added at the end. The offset changes evenly in between |
+| `from` | start of the day | When the colour leaves `start`. Clock or sun time |
+| `to` | `dimmed_by` | When the colour reaches `end`. Clock or sun time |
+
+- The colour moves at an even pace for the eye. It does not rush through orange and hang in yellow-green.
+- Brightness comes from the curve, as for any light. There is no brightness correction per colour: blue can look darker than yellow at the same brightness.
+- `hue_path` takes the place of the colour temperature for that light. Modes and stops with their own colour win, as before. `offset` in a mode still changes the brightness.
+- Night: the light holds the `end` colour. When the room leaves night, a light that is on changes to the `start` colour over `join_transition`.
+- `start` and `end` are taken round the circle: 360 is 0, -120 is 240.
+- Sun times in `from` or `to` on a day without a sunrise or sunset: the path runs from the start of the day to `dimmed_by`. One WARNING is logged.
+- A light that can not show a colour gets only the brightness, with one WARNING. A plug gets a plain on, as before.
+- A wrong value or an unknown key logs a WARNING, and the key keeps its default. `hue_path` without a `state: circadian` logs a WARNING.
+
+**Two lights that look good together.** Give the second light the same path and an `offset`. The rooms do not need to talk to each other: the same numbers and the same clock give matching colours.
+
+```yaml
+  MQTTLights:
+    - lights:
+      - zigbee2mqtt/tv_corner_strip      # in the room next door
+      hue_path:
+        start: 0
+        end: 240
+        direction: reverse
+        offset: 30             # 30 degrees from the first light on the wheel
+        offset_end: 0          # optional: the offset shrinks to 0, both have the same colour at dimmed_by
+      automations:
+        - state: circadian
+```
+
+- To try other looks, change only `offset`: 15 to 40 gives calm neighbours, 120 a lively three-colour look, 180 opposite colours.
+- The degrees are the hue of the Home Assistant colour picker, so you can try a colour there first.
+- If the two rooms leave night at different times, their colours can be a few degrees apart in the morning. Set the same `from:` on both if that bothers you.
 
 #### Start of the day
 The day starts when the room leaves a night mode for any mode except another night mode, `off` or `away`. That can be a mode event, the room's `selector_input`, or a bed that is exited.
@@ -1287,6 +1345,7 @@ key | optional | type | default | introduced in | description
 `keep_on_conditions` | True | list | | v2.4.0 | Keeps the light on when met, even if the lux constraint would turn it off. First item can be `any` or `all` (default `any`)
 `settle_time` | True | int | 15 | v2.4.0 | Seconds the on/off state and brightness reported by the light must be stable before Lightwand trusts it. Some dimmers keep changing their value after a new command. Only affects confirmation and manual change detection, never whether a command is sent. `remember` also waits this long before it stores a change
 `circadian` | True | dict or false | | v2.6.0 | Circadian curve settings of this light, over the room's. `false`: the light never follows the room's curve by itself
+`hue_path` | True | dict | | v2.6.0 | The colour of the curve goes round the colour wheel instead of following the colour temperature. See Circadian lighting
 `toggle_speed` | True | float | 1 | v1.1.4 | Set time in seconds between each toggle. Supports sub second with 0.x
 ---
 

@@ -93,6 +93,7 @@ _AUTOMATION_DEFAULTS = {
     'dimrate': None,
     'fixed': False,
     'glide': None,
+    'direction': None,
 }
 
 @dataclass(init=False)
@@ -108,6 +109,8 @@ class Automation:
     fixed: bool = False
     # 'hue': a 'circadian' entry glides to the next one round the colour wheel
     glide: Optional[str] = field(default = None, repr = False)
+    # With 'glide: hue': 'forward' (the hue goes up) or 'reverse' (down) instead of the shorter way
+    direction: Optional[str] = field(default = None, repr = False)
 
     light_properties: LightProperties = field(default_factory=LightProperties, init=False)
 
@@ -142,6 +145,8 @@ class LightSpec:
     # Circadian curve: the settings of this light (a list of keys). False: the light never follows the
     # curve of the room by itself.
     circadian: Any = None
+    # Circadian curve: the colour goes round the colour wheel instead of following the colour temperature
+    hue_path: Any = None
     # ToggleLights only. Set by the room, not read from the light dict by the builder.
     toggle: Optional[int] = None
     num_dim_steps: Optional[int] = None
@@ -189,6 +194,7 @@ class LightConfig:
     settle_time: int = 15
     hold_off_by_hand: bool = False        # from the room (bedroom), not an option of the light
     circadian: Optional[tuple] = None     # ('circadian' block of the room, 'circadian' of the light)
+    hue_path: Any = None                  # the 'hue_path' block of the light, as written
     # ToggleLights only
     toggle: Optional[int] = None
     num_dim_steps: int = 3

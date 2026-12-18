@@ -291,6 +291,10 @@ def _look_between(key: str, value, a, b) -> bool:
 # between the colour temperature before the tick and the one it sent. A light without white LEDs shows a
 # colour temperature as a colour; where exactly is up to the lamp and the integration.
 _CURVE_BLACKBODY_TOLERANCE = 0.03
+# 'hue_path': largest step round the colour wheel of one refresh, in Oklab hue degrees. A path with a short
+# 'from' / 'to' gets its refresh earlier, but not more often than every _CURVE_HUE_MIN_WAIT seconds.
+_CURVE_HUE_STEP = 3
+_CURVE_HUE_MIN_WAIT = 10
 # Capability gate. What 'supported_color_modes' of a Home Assistant light must hold before the curve sends
 # it a colour temperature (Home Assistant turns one into a colour for a light without white LEDs) or the
 # colour of a glide.
@@ -299,6 +303,15 @@ _HA_COLOUR_TEMP_MODES = _HA_COLOUR_MODES | {'color_temp'}
 # A mode or motionlights with one of these states has no look of its own: what it does not write comes
 # from the curve when the entry it builds on is 'circadian' (as 'offset' builds on that entry).
 _CURVE_INHERIT_STATES = ('none', 'lux_controlled')
+
+def _glide_direction(automation) -> Optional[str]:
+    """ 'forward' / 'reverse' of an entry's 'direction' key (for 'glide: hue'), None when it has none or
+    another value. """
+
+    direction = getattr(automation, 'direction', None)
+    if isinstance(direction, str) and direction.strip().lower() in ('forward', 'reverse'):
+        return direction.strip().lower()
+    return None
 
 def _same_look(a: dict, b: dict) -> bool:
     """ True when two light_data give the same look: 'transition' is not part of the look. """
@@ -411,6 +424,9 @@ class Light:
         self._curve_reported: Set[str] = set()                  # Zigbee2MQTT: 'color_temp' / 'color' the light has reported
         self._curve_last_tick: Optional[dict] = None            # the last tick that was sent: until when its transition
                                                                 # runs, the colour before it and the colour it sent
+        self._curve_hue_path: Optional[lightwand_curve.HuePath] = None  # 'hue_path': the colour goes round the wheel
+        self._curve_hue_times: Tuple[Optional[float], float] = (None, 0.0)  # today's 'from' (None: the start of
+                                                                # the day) and 'to' of the path, in seconds
 
         if self.lights[0].startswith('light.'):
             self.dimmable_light = True
@@ -536,6 +552,10 @@ class Light:
         curve_entries = self._curve_entries()
         if curve_entries:
             self._curve_setup(config, curve_entries)
+        elif getattr(config, 'hue_path', None) is not None:
+            self._warn_once('curve_hue_unused',
+                f"{self.lights[0]} has 'hue_path' but no 'state: circadian'. The path is not used."
+            )
 
         self._schedule_active_list()
 
@@ -1765,6 +1785,23 @@ class Light:
         if self._curve.max_step > _MANUAL_BRIGHTNESS_THRESHOLD:
             # A tick may never move the brightness further than what counts as a change by hand
             self._curve = replace(self._curve, max_step = _MANUAL_BRIGHTNESS_THRESHOLD)
+        self._curve_hue_path, problems = lightwand_curve.resolve_hue_path(getattr(config, 'hue_path', None))
+        for text in problems:
+            self.ADapi.log(f"{self.lights[0]}: {text}", level = 'WARNING')
+        path = self._curve_hue_path
+        if path is not None:
+            if _is_zwave_topic(self.lights[0]) or self.lights[0].startswith('switch.'):
+                self._warn_once('curve_hue_colour',
+                    f"{self.lights[0]} can not show a colour. Its 'hue_path' is not used."
+                )
+            if (
+                isinstance(path.begin, (int, float)) and isinstance(path.finish, (int, float))
+                and path.finish <= path.begin
+            ):
+                self._warn_once('curve_hue_times',
+                    f"'to' in 'hue_path' of {self.lights[0]} is not after 'from'. The light shows the end colour "
+                    "from 'from' on."
+                )
 
         for where, time_text, light_properties, dimrate in entries:
             at = f" at {self._sun_texts.get(time_text, time_text)}" if time_text is not None else ''
@@ -1785,9 +1822,17 @@ class Light:
             if not isinstance(stops, List):
                 continue
             for num, automation in enumerate(stops):
-                if automation.state != 'circadian' or automation.glide is None:
+                direction = getattr(automation, 'direction', None)
+                if automation.state != 'circadian' or (automation.glide is None and direction is None):
                     continue
                 at = self._sun_texts.get(automation.time, automation.time)
+                if direction is not None and (automation.glide != 'hue' or _glide_direction(automation) is None):
+                    self._warn_once(f"curve_direction_{at}",
+                        f"'direction: {direction}' for {self.lights[0]} at {at} is not used. It needs 'glide: hue' "
+                        "and forward or reverse."
+                    )
+                if automation.glide is None:
+                    continue
                 if automation.glide != 'hue':
                     self._warn_once(f"curve_glide_{automation.glide}",
                         f"Unknown 'glide: {automation.glide}' for {self.lights[0]} at {at}. Only 'hue' is known."
@@ -1877,6 +1922,16 @@ class Light:
         self._curve_day = lightwand_curve.make_day(
             self._curve, sunrise, sunset, clock(self._curve.wind_down), clock(self._curve.wind_down_orLater)
         )
+        path = self._curve_hue_path
+        if path is not None:
+            begin, finish = clock(path.begin), clock(path.finish)
+            if (path.begin is not None and begin is None) or (path.finish is not None and finish is None):
+                self._warn_once('curve_hue_no_sun',
+                    f"No sunrise or sunset for {self.lights[0]} today. Its 'hue_path' runs from the start of the "
+                    "day to 'dimmed_by'."
+                )
+                begin = finish = None
+            self._curve_hue_times = (begin, self._curve.dimmed_by if finish is None else finish)
 
     def _curve_anchor_at(self, now: datetime, night: bool) -> Tuple[Optional[float], Optional[datetime]]:
         """ When the rise of the curve starts today, in seconds since midnight. None: the night hold (the
@@ -1908,6 +1963,15 @@ class Light:
         recipe = self._curve_recipe
         return (
             recipe is not None and recipe.hold and recipe.brightness_key is not None
+            and self.is_turned_on_by_automation is True and not self.manual_override
+        )
+
+    def _curve_hue_leaves_hold(self) -> bool:
+        """ True when the light is lit by the curve with the end colour of its 'hue_path' (the night hold). """
+
+        recipe = self._curve_recipe
+        return (
+            recipe is not None and recipe.hold and recipe.hue_path
             and self.is_turned_on_by_automation is True and not self.manual_override
         )
 
@@ -1987,11 +2051,27 @@ class Light:
             if share > 0 and not self._curve_allows(key):
                 key, value = first.key, first.raw       # the light has not shown it can: the stop as written
             values[key] = copy.deepcopy(value)
+        elif recipe.hue_path:
+            if recipe.colour_key is not None and self._curve_allows(recipe.colour_key):
+                begin, finish = self._curve_hue_times
+                share = lightwand_curve.hue_path_share(seconds, anchor, begin, finish)
+                xy = lightwand_curve.hue_path_xy(self._curve_hue_path, share)
+                form = 'color.xy' if recipe.colour_key == 'color' else 'xy_color'
+                values[recipe.colour_key] = lightwand_curve._write_colour(form, recipe.colour_key, xy)
         elif recipe.colour_key is not None and self._curve_allows(recipe.colour_key):
             mired, kelvin = lightwand_curve.colour_temp_at(cfg, day, seconds, anchor)
             values[recipe.colour_key] = mired if recipe.colour_key == 'color_temp' else kelvin
 
         return values, anchor is None, store
+
+    def _curve_hue_oklab(self, recipe: Curve, moment: datetime) -> float:
+        """ The Oklab hue of the 'hue_path' colour of *recipe* at *moment*. Changes nothing. """
+
+        seconds = (moment - datetime.combine(moment.date(), dt_time())).total_seconds()
+        anchor, _ = self._curve_anchor_at(moment, recipe.night)
+        begin, finish = self._curve_hue_times
+        share = lightwand_curve.hue_path_share(seconds, anchor, begin, finish)
+        return lightwand_curve.rim_oklab_hue(lightwand_curve.hue_path_hue(self._curve_hue_path, share))
 
     def _curve_normal_entry(self) -> Optional[Tuple[list, int]]:
         """ (list, index) of the entry of the light's own automations that is active now, when it is
@@ -2083,6 +2163,7 @@ class Light:
 
         night = self._curve_night()
         brightness_key = colour_key = floor_value = brightness_glide = colour_glide = None
+        hue_path = False
         stop_brightness = None
         if stop.brightness is not None:
             low = stop_properties.light_data[stop.brightness_key]
@@ -2118,6 +2199,10 @@ class Light:
                     colour_glide = span + (stop.colour, after.colour, hue)
                 elif not from_stop and stop.colour is not None:
                     payload[stop.colour.key] = copy.deepcopy(stop.colour.raw)
+            elif self._curve_hue_path is not None and not self._zwave_value:
+                # The colour goes round the wheel instead of following the colour temperature
+                colour_key = 'color' if self._curve_mired else 'xy_color'
+                hue_path = True
             elif cfg.has_colour and not self._zwave_value:
                 colour_key = 'color_temp' if self._curve_mired else 'color_temp_kelvin'
 
@@ -2135,10 +2220,14 @@ class Light:
             floor = floor_value,
             colour_key = colour_key,
             colour_glide = colour_glide,
+            hue_path = hue_path,
             night = night,
             ticks = 'effect' not in payload,
         )
         values, hold, store = self._curve_values(recipe, self._curve_now())
+        if hue_path and not hold and self._curve_hue_leaves_hold():
+            # The day starts for a light that shows the end colour of its path: the start colour comes slowly
+            join = True
         if colour_glide is not None:
             # The key can change along the stretch (colour temperature to colour)
             payload.pop(colour_glide[2].key, None)
@@ -2167,9 +2256,10 @@ class Light:
             moving.update((recipe.colour_glide[2].key, recipe.colour_glide[3].key))
         return {key: copy.deepcopy(value) for key, value in light_data.items() if key not in moving}
 
-    def _curve_next_stop(self, stop_at: Optional[Tuple[list, int]]) -> Tuple[lightwand_curve.Look, tuple, bool]:
+    def _curve_next_stop(self, stop_at: Optional[Tuple[list, int]]) -> Tuple[lightwand_curve.Look, tuple, object]:
         """ For the circadian entry at *stop_at* (list, index): (what the circadian entry after it writes,
-        (start, end) of the stretch between the two in seconds since midnight, glide round the colour wheel).
+        (start, end) of the stretch between the two in seconds since midnight, glide round the colour wheel:
+        False, True the shorter way, or the 'direction' of the entry: 'forward' / 'reverse').
         An empty look when the next entry is not 'state: circadian' or there is none: the last stop of the
         day holds until midnight. Changes nothing. """
 
@@ -2186,10 +2276,11 @@ class Light:
             start = seconds(entries[num])
             if num + 1 >= len(entries) or entries[num + 1].state != 'circadian':
                 return lightwand_curve.Look(), (start, start), False
+            hue = entries[num].glide == 'hue'
             return (
                 lightwand_curve.read_look(entries[num + 1].light_properties.light_data),
                 (start, seconds(entries[num + 1])),
-                entries[num].glide == 'hue'
+                (_glide_direction(entries[num]) or True) if hue else False
             )
         except Exception:
             return nothing
@@ -2213,20 +2304,49 @@ class Light:
             self._curve_anchor = recipe.anchor
             recipe = replace(recipe, anchor = None)
         self._curve_recipe = recipe
+        if (
+            recipe is not None and recipe.hue_path and recipe.colour_key is not None
+            and not self._curve_allows(recipe.colour_key) and self._curve_colour_known()
+        ):
+            self._warn_once('curve_hue_colour',
+                f"{self.lights[0]} does not show colours. It gets the brightness of the curve, not its 'hue_path'."
+            )
         self._curve_arm_extra()
+
+    def _curve_colour_known(self) -> bool:
+        """ True when it is known what colours the light can show (Home Assistant: supported_color_modes). """
+
+        return self._curve_colour_modes is not None
 
     def _curve_next_step(self, recipe: Curve, now: datetime) -> Optional[int]:
         """ Seconds until the brightness of *recipe* is 'max_step' away from what it is at *now*. None when
         that is not before the next tick comes anyway. Changes nothing. """
 
-        if recipe.brightness_key is None and recipe.brightness_glide is None:
+        hue = (
+            recipe.hue_path and recipe.colour_key is not None and self._curve_hue_path is not None
+            and self._curve_allows(recipe.colour_key)
+        )
+        if recipe.brightness_key is None and recipe.brightness_glide is None and not hue:
             return None
 
-        def brightness_in(seconds: float) -> float:
-            light_data = self._curve_light_data(recipe, self._curve_values(recipe, now + timedelta(seconds = seconds))[0])
-            return light_data.get('brightness', light_data.get('value', 0))
+        wait = None
+        if recipe.brightness_key is not None or recipe.brightness_glide is not None:
+            def brightness_in(seconds: float) -> float:
+                light_data = self._curve_light_data(recipe, self._curve_values(recipe, now + timedelta(seconds = seconds))[0])
+                return light_data.get('brightness', light_data.get('value', 0))
 
-        wait = lightwand_curve.first_change(brightness_in, 0.0, float(self._curve.interval), self._curve.max_step)
+            wait = lightwand_curve.first_change(brightness_in, 0.0, float(self._curve.interval), self._curve.max_step)
+        if hue:
+            # 'hue_path': no step round the wheel larger than _CURVE_HUE_STEP (a short 'from' / 'to')
+            start = self._curve_hue_oklab(recipe, now)
+
+            def hue_in(seconds: float) -> float:
+                return ((self._curve_hue_oklab(recipe, now + timedelta(seconds = seconds)) - start + 180) % 360) - 180
+
+            hue_wait = lightwand_curve.first_change(hue_in, 0.0, float(self._curve.interval), _CURVE_HUE_STEP)
+            if hue_wait is not None:
+                hue_wait = max(_CURVE_HUE_MIN_WAIT, hue_wait)
+                wait = hue_wait if wait is None else min(wait, hue_wait)
         return None if wait is None else max(1, int(wait))
 
     def _curve_arm_extra(self) -> None:
@@ -2282,6 +2402,9 @@ class Light:
         wait = self._curve_next_step(refreshed, now)
         if wait is not None:
             transition = min(transition, wait)
+        if recipe.hue_path and recipe.hold and not hold:
+            # The day starts: from the end colour of the path to the start colour, slowly
+            transition = self._curve.join_transition
         if transition > 0 and not self._zwave_value:
             light_data['transition'] = transition
 
@@ -3295,6 +3418,12 @@ class MQTTLight(Light):
         if key in ('color_temp', 'color'):
             return key in self._curve_reported
         return True
+
+    def _curve_colour_known(self) -> bool:
+        """ True once the light has reported its brightness or a colour: what it has not reported by then it
+        does not have. """
+
+        return self.dimmable_light or bool(self._curve_reported)
 
     def _curve_note_report(self, payload: dict) -> None:
         """ Circadian curve: what the light shows it can do with this state payload. The first time it shows

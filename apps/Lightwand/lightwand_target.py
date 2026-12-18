@@ -42,7 +42,9 @@ class Curve:
     floor: Optional[int] = None                 # motion with its own brightness: never below it
     colour_key: Optional[str] = None            # the colour temperature of the curve, under this key ...
     colour_glide: Optional[tuple] = None        # ... or the glide between two stops: (start, end, from, to, hue)
-    night: bool = False                         # the room is in a night mode: the night hold
+    hue_path: bool = False                      # the colour under colour_key is the light's 'hue_path', not a
+                                                # colour temperature
+    night: bool = False                        # the room is in a night mode: the night hold
     ticks: bool = True                          # False: no refresh (an effect starts again with every command)
     hold: bool = False                          # the look was made on the night hold
     anchor: Optional[datetime] = None           # start of the day to store with this command

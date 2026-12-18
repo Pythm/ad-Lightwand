@@ -2,12 +2,14 @@
 
 Brightness follows the person: it rises from the anchor (the start of the day), stays at the day level and
 winds down to 'dimmed_by'. Colour temperature follows the sun: coolest at solar noon, warm at sunrise and
-sunset and after sunset, with a floor in the morning ('morning_cool').
+sunset and after sunset, with a floor in the morning ('morning_cool'). A light with a 'hue_path' gets a colour
+that goes round the colour wheel from the start of the day to 'dimmed_by' instead.
 
 Times are seconds since midnight, local clock, of the day the curve is for. """
 
 from __future__ import annotations
 
+import bisect
 import colorsys
 import math
 from dataclasses import dataclass
@@ -525,9 +527,10 @@ def _write_mired(form: str, mired: float, a: Colour, b: Colour):
     low, high = sorted((1000000 / a.mired, 1000000 / b.mired))
     return max(round_half_up(low), min(round_half_up(high), round_half_up(1000000 / whole)))
 
-def _hue_arc(a: Tuple[float, float], b: Tuple[float, float], x: float) -> Tuple[float, float]:
+def _hue_arc(a: Tuple[float, float], b: Tuple[float, float], x: float, direction: Optional[str] = None) -> Tuple[float, float]:
     """ From colour *a* to *b* round the colour wheel: the hue along the shorter arc, the saturation in a
-    straight line. A colour without saturation takes the hue of the other one. """
+    straight line. A colour without saturation takes the hue of the other one. *direction*: 'forward' (the
+    hue goes up) or 'reverse' (down) instead of the shorter arc. """
 
     hue_a, sat_a = rgb_to_hs(*xy_to_rgb(*a))
     hue_b, sat_b = rgb_to_hs(*xy_to_rgb(*b))
@@ -536,16 +539,43 @@ def _hue_arc(a: Tuple[float, float], b: Tuple[float, float], x: float) -> Tuple[
     if sat_b <= 0:
         hue_b = hue_a
     delta = hue_b - hue_a
-    if abs(delta) > 180:
+    if direction == 'forward':
+        delta %= 360
+    elif direction == 'reverse':
+        delta = -((-delta) % 360)
+    elif abs(delta) > 180:
         delta -= math.copysign(360.0, delta)
     return rgb_to_xy(*hs_to_rgb((hue_a + delta * x) % 360, sat_a + (sat_b - sat_a) * x))
 
-def glide_colour(a: Colour, b: Colour, x: float, hue: bool = False) -> Tuple[str, Any]:
+def _outside_srgb(xy: Tuple[float, float]) -> bool:
+    """ True for a colour that sRGB can not show (one of r, g, b would be below 0). """
+
+    x, y = xy
+    if y <= 0:
+        return False
+    XYZ = (x / y, 1.0, (1 - x - y) / y)
+    linear = [sum(m * c for m, c in zip(row, XYZ)) for row in _XYZ_TO_RGB]
+    return min(linear) < -0.001 * max(linear)
+
+def _hue_arc_kept(a: Tuple[float, float], b: Tuple[float, float], x: float, direction: Optional[str] = None) -> Tuple[float, float]:
+    """ _hue_arc, and a stop outside sRGB is still reached without a jump: _hue_arc goes round the wheel
+    from and to the colour cut to sRGB, and what the stop lies outside it is added in step with *x*. """
+
+    xy = _hue_arc(a, b, x, direction)
+    for stop, weight in ((a, 1 - x), (b, x)):
+        if _outside_srgb(stop):
+            cut = rgb_to_xy(*xy_to_rgb(*stop))
+            xy = (xy[0] + (stop[0] - cut[0]) * weight, xy[1] + (stop[1] - cut[1]) * weight)
+    return xy
+
+def glide_colour(a: Colour, b: Colour, x: float, hue: Any = False) -> Tuple[str, Any]:
     """ (key, value) of the colour at share *x* (0..1) of the way from stop *a* to stop *b*.
     Two colour temperatures glide in mired. Anything else glides in CIE u'v' (a colour temperature is
     placed on the blackbody curve) and is written in the key of the stop that is a colour: of *a*, or of
     *b* when *a* is a colour temperature. *hue*: round the colour wheel instead (not with a colour
-    temperature). At a stop, and between two stops with the same value, the value is sent as written. """
+    temperature): True along the shorter arc, 'forward' / 'reverse' the hue up / down. A stop outside
+    sRGB is reached without a jump. At a stop, and between two stops with the same value, the value is
+    sent as written. """
 
     if x <= 0 or (a.key == b.key and a.raw == b.raw):
         return a.key, a.raw
@@ -558,7 +588,7 @@ def glide_colour(a: Colour, b: Colour, x: float, hue: bool = False) -> Tuple[str
     if x >= 1 and b.form == out.form and b.key == out.key:
         return b.key, b.raw
     if hue and a.xy is not None and b.xy is not None:
-        xy = _hue_arc(a.xy, b.xy, x)
+        xy = _hue_arc_kept(a.xy, b.xy, x, hue if isinstance(hue, str) else None)
     else:
         ua, va = xy_to_uv(*a.as_xy())
         ub, vb = xy_to_uv(*b.as_xy())
@@ -569,6 +599,185 @@ def glide_number(a: float, b: float, x: float) -> float:
     """ A straight line from *a* to *b*, *x* kept in 0..1. """
 
     return a + (b - a) * max(0.0, min(1.0, x))
+
+
+# ---- Colour round the wheel ('hue_path' of a light)
+# Degrees are the hue of HSV on the edge of sRGB (full saturation), the scale of the Home Assistant colour
+# picker: red 0, yellow 60, green 120, cyan 180, blue 240, magenta 300. The colour moves at an even pace in
+# Oklab hue (Bjorn Ottosson 2020), the hue as the eye sees it, so it does not rush through orange and hang
+# in yellow-green as even steps of HSV hue would.
+_HUE_PATH_MIN_SLOPE = 0.05      # Oklab degrees per HSV degree at least: near blue the Oklab hue of the
+                                # sRGB edge runs back a little (0.16 degrees from HSV 231 to 240, at most
+                                # 0.01 in xy); the table must rise everywhere
+
+def _srgb_linear(c: float) -> float:
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+def _rim_linear(hue: float) -> Tuple[float, float, float]:
+    """ Linear r, g, b (0..1) of the edge of sRGB at an HSV hue. """
+
+    r, g, b = colorsys.hsv_to_rgb((float(hue) % 360) / 360, 1.0, 1.0)
+    return _srgb_linear(r), _srgb_linear(g), _srgb_linear(b)
+
+def _oklab_hue(r: float, g: float, b: float) -> float:
+    """ The Oklab hue in degrees (0..360) of a linear sRGB colour. Matrices of Ottosson's
+    linear_srgb_to_oklab. """
+
+    l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    l, m, s = (math.copysign(abs(v) ** (1 / 3), v) for v in (l, m, s))
+    a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+    b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    return math.degrees(math.atan2(b, a)) % 360
+
+def _make_rim_table() -> List[float]:
+    """ Oklab hue of the edge of sRGB at HSV hue 0, 1, ... 360, as one rising turn: _RIM_TABLE[360] is
+    _RIM_TABLE[0] + 360. Where the Oklab hue runs back or stands still it rises by _HUE_PATH_MIN_SLOPE,
+    and the turn is scaled back to 360 degrees. """
+
+    raw = [_oklab_hue(*_rim_linear(hue)) for hue in range(361)]
+    steps = [max(((b - a + 180) % 360) - 180, _HUE_PATH_MIN_SLOPE) for a, b in zip(raw, raw[1:])]
+    scale = 360 / sum(steps)
+    table = [raw[0]]
+    for step in steps:
+        table.append(table[-1] + step * scale)
+    table[-1] = raw[0] + 360
+    if any(b <= a for a, b in zip(table, table[1:])):
+        raise ValueError('the hue table of the sRGB edge does not rise')
+    return table
+
+_RIM_TABLE = _make_rim_table()
+
+def _rim_unwrapped(hue: float) -> float:
+    """ The Oklab hue of an HSV hue, from _RIM_TABLE[0] to _RIM_TABLE[0] + 360. """
+
+    hue = float(hue) % 360
+    i = min(359, int(hue))
+    return _RIM_TABLE[i] + (_RIM_TABLE[i + 1] - _RIM_TABLE[i]) * (hue - i)
+
+def rim_oklab_hue(hue: float) -> float:
+    """ The Oklab hue (0..360) of the edge of sRGB at an HSV hue. """
+
+    return _rim_unwrapped(hue) % 360
+
+def rim_hue_from_oklab(oklab: float) -> float:
+    """ The HSV hue (0..360) of the edge of sRGB that has this Oklab hue. """
+
+    first = _RIM_TABLE[0]
+    target = first + (float(oklab) - first) % 360
+    i = min(359, max(0, bisect.bisect_right(_RIM_TABLE, target) - 1))
+    low, high = _RIM_TABLE[i], _RIM_TABLE[i + 1]
+    return (i + (target - low) / (high - low)) % 360
+
+def rim_xy(hue: float) -> Tuple[float, float]:
+    """ CIE xy of the edge of sRGB at an HSV hue. """
+
+    linear = _rim_linear(hue)
+    X, Y, Z = (sum(m * c for m, c in zip(row, linear)) for row in _RGB_TO_XYZ)
+    return X / (X + Y + Z), Y / (X + Y + Z)
+
+def _hue_degrees(value) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"not a number: {value!r}")
+    return value % 360
+
+def _direction(value) -> str:
+    if not isinstance(value, str) or value.strip().lower() not in ('forward', 'reverse'):
+        raise ValueError(f"must be forward or reverse: {value!r}")
+    return value.strip().lower()
+
+HUE_PATH_DEFAULTS = {
+    'start': 0,
+    'end': 240,
+    'direction': 'forward',
+    'offset': 0,
+    'offset_end': None,         # None: the same as 'offset'
+    'from': None,               # None: the start of the day of the room
+    'to': None,                 # None: 'dimmed_by'
+}
+_HUE_PATH_PARSERS = {
+    'start': _hue_degrees,
+    'end': _hue_degrees,
+    'direction': _direction,
+    'offset': _number(-360, 360),
+    'offset_end': _number(-360, 360),
+    'from': _clock_or_sun,
+    'to': _clock_or_sun,
+}
+
+@dataclass(frozen = True)
+class HuePath:
+    """ The 'hue_path' of a light. Hues in HSV degrees, times in seconds or as a sun time text. """
+
+    start: float
+    end: float
+    direction: str              # 'forward': the hue goes up, 'reverse': down
+    offset: float               # added to the hue at the start ...
+    offset_end: float           # ... and this at the end, in a straight line between
+    begin: Any = None           # 'from'. None: the start of the day
+    finish: Any = None          # 'to'. None: 'dimmed_by'
+
+def resolve_hue_path(block) -> Tuple[Optional[HuePath], List[str]]:
+    """ The 'hue_path' block of a light. Returns (path, [text]): None without a block, one text per bad or
+    unknown key. A bad value leaves the key at its default. """
+
+    if block is None:
+        return None, []
+    if not isinstance(block, dict):
+        return None, [f"'hue_path' must be a list of keys, got {block!r}. It is not used."]
+    values = dict(HUE_PATH_DEFAULTS)
+    problems: List[str] = []
+    for key, value in block.items():
+        if key not in _HUE_PATH_PARSERS:
+            problems.append(f"Unknown key '{key}' in 'hue_path' is ignored.")
+            continue
+        try:
+            values[key] = _HUE_PATH_PARSERS[key](value)
+        except (TypeError, ValueError) as e:
+            problems.append(f"Not able to use '{key}: {value}' in 'hue_path' ({e}). The default is used.")
+    if values['offset_end'] is None:
+        values['offset_end'] = values['offset']
+    return HuePath(values['start'], values['end'], values['direction'], values['offset'], values['offset_end'],
+                   values['from'], values['to']), problems
+
+def _path_lead(path: HuePath, p: float) -> float:
+    """ The HSV hue of the path at share *p*, before the offset. """
+
+    if p <= 0:
+        return path.start
+    if p >= 1:
+        return path.end
+    ok = _rim_unwrapped(path.start)
+    gap = 360.0 if path.start == path.end else (_rim_unwrapped(path.end) - ok) % 360
+    length = gap
+    if path.direction == 'reverse':
+        length = -(360.0 if path.start == path.end else 360.0 - gap)
+    return rim_hue_from_oklab(ok + length * p)
+
+def hue_path_hue(path: HuePath, p: float) -> float:
+    """ The HSV hue (0..360) of *path* at share *p* (0..1) of its way, with the offset. """
+
+    p = max(0.0, min(1.0, float(p)))
+    hue = _path_lead(path, p)
+    hue = hue + path.offset + (path.offset_end - path.offset) * p
+    return hue % 360
+
+def hue_path_xy(path: HuePath, p: float) -> Tuple[float, float]:
+    """ CIE xy of *path* at share *p* (0..1) of its way. """
+
+    return rim_xy(hue_path_hue(path, p))
+
+def hue_path_share(t: float, anchor: Optional[float], begin: Optional[float], finish: float) -> float:
+    """ How far along its way the path is at *t*, 0..1. *anchor*: the start of the day; None or later than
+    *t*: the night hold, the end colour (1). *begin*: 'from' today, None: the anchor. *finish*: 'to' today. """
+
+    if anchor is None or t < anchor:
+        return 1.0
+    start = anchor if begin is None else begin
+    if finish <= start:
+        return 1.0 if t >= start else 0.0
+    return max(0.0, min(1.0, (t - start) / (finish - start)))
 
 
 # ---- Ticks

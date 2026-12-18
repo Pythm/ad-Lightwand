@@ -95,6 +95,7 @@ A room without any light list starts, but does nothing.
 | `options` | room's | List: `night_motion`, `dim_while_motion`, `take_manual_control`, `verify_if_executed`. A dict like `{take_manual_control: false}` turns a room option off for this light |
 | `settle_time` | 15 | Seconds a reported change must be stable |
 | `circadian` | none | Curve settings of this light over the room's, or `false` |
+| `hue_path` | none | The curve colour goes round the colour wheel: `start`, `end`, `direction`, `offset`, `offset_end`, `from`, `to` (see Circadian lighting) |
 | `adaptive_switch`, `adaptive_sleep_mode` | room's | |
 | `enable_light_control`, `light_control_state` | none, `'on'` | The light is only controlled while that entity has that state (read at start) |
 | `toggle`, `num_dim_steps`, `toggle_speed`, `prewait_toggle` | 3, 3, 1, 0 | `ToggleLights` only |
@@ -103,7 +104,7 @@ An unknown key in a light entry, in a mode or in a `motionlights` dict stops the
 
 ### Keys of a timed entry and of a mode
 
-- Timed entry (`automations`, `motionlights` list): `time` (`'00:00:00'`), `orLater`, `fixed` (false), `dimrate`, `glide` (`hue`), `state`, `light_data`, `offset`, `max_brightness_pct` / `min_brightness_pct` (for `adaptive`). An entry can also be a bare state string.
+- Timed entry (`automations`, `motionlights` list): `time` (`'00:00:00'`), `orLater`, `fixed` (false), `dimrate`, `glide` (`hue`), `direction` (`forward` / `reverse`, only with `glide: hue`), `state`, `light_data`, `offset`, `max_brightness_pct` / `min_brightness_pct` (for `adaptive`). An entry can also be a bare state string.
 - Mode (`light_modes`): `mode` (required), `noMotion`, `automations`, `motionlights`, `state`, `light_data`, `offset`, `toggle`, `max_brightness_pct`, `min_brightness_pct`.
 - A list whose first entry is not at `00:00:00` gets a `turn_off` at midnight added.
 
@@ -168,7 +169,9 @@ One `state` per entry. Without one, the mode decides (`turn_on` in `automagical`
 - ModeManagement: keep `wake_window` around `morning_start_listen_time` and `execute_morning_at`. Set `dimmed_by` at or before `night_start_listen_time`.
 - `offset` in a mode or `motionlights` is relative to the curve only when the entry it builds on is `state: circadian`, and only for a mode / motion entry with no state (or `lux_controlled`). A mode with `state: turn_on` takes nothing from the curve.
 - `morning` can be an `offset` on the curve or its own `light_data`.
-- Stops: `state: circadian` entries with a colour or brightness. The light glides to the next stop and holds the last one until midnight. Repeat a colour to hold it. Use the colour keys of the list (see Light lists). `glide: hue` goes round the colour wheel.
+- Stops: `state: circadian` entries with a colour or brightness. The light glides to the next stop and holds the last one until midnight. Repeat a colour to hold it. Use the colour keys of the list (see Light lists). `glide: hue` goes round the colour wheel, the shorter way. Add `direction: forward` (hue up: red, yellow, green, blue) or `direction: reverse` (hue down: red, magenta, blue) to choose the way.
+- `hue_path:` on a light (not in the room block): the curve colour moves along the edge of the colour wheel instead of following the colour temperature. Keys: `start` (0), `end` (240), in degrees of the Home Assistant colour picker (red 0, yellow 60, green 120, cyan 180, blue 240, magenta 300); `direction` (`forward`: degrees go up, or `reverse`); `offset` (0) and `offset_end` (same as `offset`), degrees added, -360 to 360; `from` (default: when the room leaves night) and `to` (default: `dimmed_by`), clock or sun time. `start` equal to `end` is a full circle. The light needs `state: circadian` (written or implicit). Brightness stays the curve's. Night holds the `end` colour; when the room leaves night a lit light changes to `start` over `join_transition`. Modes and stops with their own colour win. A light that can not show colour gets brightness only and one WARNING.
+- Two lights that should match: the same `hue_path` and an `offset` on the second one. Rooms do not talk to each other: same numbers and same clock give the same colours. `offset` 15-40 gives calm neighbours, 120 a lively look, 180 opposite colours. `offset_end: 0` gives both the same colour at the end.
 - Brightness on the curve is 1-254. `brightness_pct`, `effect`, `gradient` and similar are sent as written, with a WARNING.
 - `dimrate` is not used with `state: circadian`.
 - An earlier `orLater` can push a `state: circadian` entry out of order. It is then left out that day with a WARNING. Use `fixed: true`.
@@ -214,8 +217,9 @@ Do not "fix" these in the config or the code:
 ## Rules for the assistant
 
 - Never configure `motionlights` with a negative `offset`: motion would dim the light. The app allows it, but do not suggest it.
-- Plugs and switches: only `turn_on` / `turn_off` states. No `light_data`, no `offset`, no `state: circadian`. In a room with a `circadian:` block give a plug in a light list `circadian: false`.
+- Plugs and switches: only `turn_on` / `turn_off` states. No `light_data`, no `offset`, no `state: circadian`, never `hue_path`. In a room with a `circadian:` block give a plug in a light list `circadian: false`.
+- `hue_path` and `direction`: ask the user which colours (`start`, `end`, as colour names or picker degrees) and which way round the wheel. Never guess them. Use `hue_path` only on lights that can show colour.
 - Use the IKEA lists only for bulbs the user names as ignoring the transition.
 - Do not copy the ad-Weather sensors into a room. Add a room lux sensor only for another side of the house.
 - Do not edit the `.py` files to change behaviour unless the user asks.
-- After a change, ask the user to check the log: no ERROR from the room at start, no WARNING about `circadian` keys, and the `Manual Override` INFO lines when they test a change by hand.
+- After a change, ask the user to check the log: no ERROR from the room at start, no WARNING about `circadian` or `hue_path` keys, and the `Manual Override` INFO lines when they test a change by hand.
