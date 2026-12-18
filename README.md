@@ -592,8 +592,13 @@ A fade between two stops goes in a straight line through the colour wheel. Red t
 | `direction` | `forward` | `forward`: the degrees go up. `reverse`: they go down. `start` equal to `end` is a full circle |
 | `offset` | 0 | Degrees added to the colour at the start (-360 to 360) |
 | `offset_end` | same as `offset` | Degrees added at the end. The offset changes evenly in between |
-| `from` | start of the day | When the colour leaves `start`. Clock or sun time |
+| `from` | start of the day | When the colour leaves `start`. Clock or sun time. Not used with a morning |
 | `to` | `dimmed_by` | When the colour reaches `end`. Clock or sun time |
+| `morning_start` | not set | Colour when the room leaves night, in degrees. Needs `morning_end` |
+| `morning_end` | not set | Colour the morning ends at, in degrees |
+| `morning_until` | `'sunrise + 01:00:00'` | When the morning ends. Clock or sun time |
+| `morning_until_orLater` | `'11:00:00'` | The morning never ends earlier than this |
+| `meet_speed` | 1 | Degrees per second from the morning colour to the day path |
 
 - The colour moves at an even pace for the eye. It does not rush through orange and hang in yellow-green.
 - Brightness comes from the curve, as for any light. There is no brightness correction per colour: blue can look darker than yellow at the same brightness.
@@ -604,25 +609,51 @@ A fade between two stops goes in a straight line through the colour wheel. Red t
 - A light that can not show a colour gets only the brightness, with one WARNING. A plug gets a plain on, as before.
 - A wrong value or an unknown key logs a WARNING, and the key keeps its default. `hue_path` without a `state: circadian` logs a WARNING.
 
+**A morning of its own.** With `morning_start` and `morning_end` the day has three parts:
+1. **Morning.** When the room leaves night (the start of the day, as for the brightness), the colour starts at `morning_start` and moves to `morning_end` in `direction`. It gets there at `morning_until`.
+2. **Meeting point.** Then the colour moves at `meet_speed` degrees per second in `direction` to `start`. A light with an `offset` goes on, at the same speed, by the offset to `start + offset`. With 1 degree per second, a gap of 40 degrees takes 40 seconds.
+3. **Day path.** From there to `end` (plus `offset_end`) at `to`, held through the night, as above.
+
+- Each light has its own morning colours. The meeting point and the day path are shared by lights with the same `start`, `end` and `direction`.
+- The morning has no offset. The offset counts from the meeting point on.
+- A room that leaves night after `morning_until` has no morning: the meeting starts at once, from `morning_end`.
+- A room that leaves night after `wake_window` counts its day from the end of the window, as the brightness does. The light can then come on on the day path.
+- Only one of `morning_start` and `morning_end`: one WARNING, and no morning. `from` is not used with a morning (one WARNING).
+- Without the morning keys nothing changes.
+- After a restart the light takes the place the clock gives it at the next event.
+
 **Two lights that look good together.** Give the second light the same path and an `offset`. The rooms do not need to talk to each other: the same numbers and the same clock give matching colours.
 
 ```yaml
   MQTTLights:
     - lights:
-      - zigbee2mqtt/tv_corner_strip      # in the room next door
+      - zigbee2mqtt/living_room_strip
       hue_path:
-        start: 0
+        morning_start: 20      # its own morning: orange-red ...
+        morning_end: 0         # ... to red
+        start: 340             # meeting point
         end: 240
         direction: reverse
-        offset: 30             # 30 degrees from the first light on the wheel
-        offset_end: 0          # optional: the offset shrinks to 0, both have the same colour at dimmed_by
+      automations:
+        - state: circadian
+    - lights:
+      - zigbee2mqtt/tv_corner_strip      # in the room next door
+      hue_path:
+        morning_start: 10
+        morning_end: 355
+        start: 340             # the same day path ...
+        end: 240
+        direction: reverse
+        offset: -40            # ... 40 degrees on: 300 after the meeting point, 200 at dimmed_by
       automations:
         - state: circadian
 ```
 
+- `offset` is added in degrees, with its sign. With `direction: reverse` a negative offset is ahead of the other light on its way.
+- `offset_end` lets the offset change through the day, for example to 0 for the same colour at `dimmed_by`.
 - To try other looks, change only `offset`: 15 to 40 gives calm neighbours, 120 a lively three-colour look, 180 opposite colours.
 - The degrees are the hue of the Home Assistant colour picker, so you can try a colour there first.
-- If the two rooms leave night at different times, their colours can be a few degrees apart in the morning. Set the same `from:` on both if that bothers you.
+- Without a morning, two rooms that leave night at different times can be a few degrees apart in the morning. Set the same `from:` on both, or give both a morning: the day path then starts at the meeting point for both.
 
 #### Start of the day
 The day starts when the room leaves a night mode for any mode except another night mode, `off` or `away`. That can be a mode event, the room's `selector_input`, or a bed that is exited.

@@ -695,6 +695,11 @@ HUE_PATH_DEFAULTS = {
     'offset_end': None,         # None: the same as 'offset'
     'from': None,               # None: the start of the day of the room
     'to': None,                 # None: 'dimmed_by'
+    'morning_start': None,      # the morning colours. Both or none
+    'morning_end': None,
+    'morning_until': 'sunrise + 01:00:00',      # the morning ends ...
+    'morning_until_orLater': 11 * 3600.0,       # ... never earlier than this
+    'meet_speed': 1,            # degrees per second from the morning colour to the day path
 }
 _HUE_PATH_PARSERS = {
     'start': _hue_degrees,
@@ -704,6 +709,11 @@ _HUE_PATH_PARSERS = {
     'offset_end': _number(-360, 360),
     'from': _clock_or_sun,
     'to': _clock_or_sun,
+    'morning_start': _hue_degrees,
+    'morning_end': _hue_degrees,
+    'morning_until': _clock_or_sun,
+    'morning_until_orLater': _clock_or_sun,
+    'meet_speed': _number(0.01, 360),
 }
 
 @dataclass(frozen = True)
@@ -717,6 +727,18 @@ class HuePath:
     offset_end: float           # ... and this at the end, in a straight line between
     begin: Any = None           # 'from'. None: the start of the day
     finish: Any = None          # 'to'. None: 'dimmed_by'
+    # The morning: from the start of the day the colour goes from morning_start to morning_end, reached at
+    # morning_until (never earlier than morning_until_orLater). Then the meeting: at meet_speed degrees per
+    # second to the day path. None: no morning, the day path starts at the start of the day
+    morning_start: Optional[float] = None
+    morning_end: Optional[float] = None
+    morning_until: Any = 'sunrise + 01:00:00'
+    morning_until_orLater: Any = 11 * 3600.0
+    meet_speed: float = 1
+
+    @property
+    def has_morning(self) -> bool:
+        return self.morning_start is not None and self.morning_end is not None
 
 def resolve_hue_path(block) -> Tuple[Optional[HuePath], List[str]]:
     """ The 'hue_path' block of a light. Returns (path, [text]): None without a block, one text per bad or
@@ -738,8 +760,20 @@ def resolve_hue_path(block) -> Tuple[Optional[HuePath], List[str]]:
             problems.append(f"Not able to use '{key}: {value}' in 'hue_path' ({e}). The default is used.")
     if values['offset_end'] is None:
         values['offset_end'] = values['offset']
-    return HuePath(values['start'], values['end'], values['direction'], values['offset'], values['offset_end'],
-                   values['from'], values['to']), problems
+    if (values['morning_start'] is None) != (values['morning_end'] is None):
+        problems.append("'hue_path' needs both 'morning_start' and 'morning_end' for a morning. There is no morning.")
+        values['morning_start'] = values['morning_end'] = None
+    if values['morning_start'] is not None and values['from'] is not None:
+        problems.append("'from' in 'hue_path' is not used with 'morning_start' and 'morning_end': the day path starts "
+                        "after the morning.")
+        values['from'] = None
+    return HuePath(
+        values['start'], values['end'], values['direction'], values['offset'], values['offset_end'],
+        values['from'], values['to'],
+        morning_start = values['morning_start'], morning_end = values['morning_end'],
+        morning_until = values['morning_until'], morning_until_orLater = values['morning_until_orLater'],
+        meet_speed = values['meet_speed'],
+    ), problems
 
 def _path_lead(path: HuePath, p: float) -> float:
     """ The HSV hue of the path at share *p*, before the offset. """
@@ -778,6 +812,74 @@ def hue_path_share(t: float, anchor: Optional[float], begin: Optional[float], fi
     if finish <= start:
         return 1.0 if t >= start else 0.0
     return max(0.0, min(1.0, (t - start) / (finish - start)))
+
+def hue_morning_until(until: Optional[float], or_later: Optional[float]) -> Optional[float]:
+    """ When the morning of a 'hue_path' ends today: 'morning_until', never earlier than
+    'morning_until_orLater'. None of them known today (no sun): None. """
+
+    known = [t for t in (until, or_later) if t is not None]
+    return max(known) if known else None
+
+def _morning_hue(path: HuePath, m: float) -> float:
+    """ The HSV hue of the morning at share *m* (0..1): from morning_start to morning_end in the direction of
+    the path, at an even Oklab pace. Without an offset. The same two colours: that colour all morning. """
+
+    if path.morning_start == path.morning_end:
+        return path.morning_start
+    morning = HuePath(path.morning_start, path.morning_end, path.direction, 0, 0)
+    return hue_path_hue(morning, m)
+
+def _meeting(path: HuePath, p: float) -> Tuple[float, float, float]:
+    """ (lead hue of the day path at share *p*, its offset, degrees from morning_end to that lead hue in the
+    direction of the path). """
+
+    lead = _path_lead(path, p)
+    off = path.offset + (path.offset_end - path.offset) * p
+    if path.direction == 'reverse':
+        leg = (path.morning_end - lead) % 360
+    else:
+        leg = (lead - path.morning_end) % 360
+    return lead, off, leg
+
+def hue_path_hue_at(path: HuePath, t: float, anchor: Optional[float], begin: Optional[float], finish: float,
+                    until: Optional[float] = None) -> float:
+    """ The HSV hue (0..360) of *path* at *t*. *anchor*, *begin*, *finish*: as hue_path_share. *until*: when the
+    morning ends today (hue_morning_until). A path without a morning, or *until* None: the day path from the
+    anchor (or 'from') to 'to'. With a morning the day has three parts:
+    - morning: from the anchor the colour goes from morning_start to morning_end, reached at *until*;
+    - meeting: from *until* (or the anchor, when that is later) the colour moves at meet_speed degrees per
+      second in the direction of the path to the day path, then by the offset (its own sign) to its place;
+    - day path: from the start of the meeting to 'to', with the offset, as without a morning.
+    Before the anchor: the night hold, the end colour. """
+
+    if until is None or not path.has_morning:
+        return hue_path_hue(path, hue_path_share(t, anchor, begin, finish))
+    if anchor is None or t < anchor:
+        return hue_path_hue(path, 1.0)
+    if t < until:
+        return _morning_hue(path, (t - anchor) / (until - anchor))
+    meet = max(anchor, until)
+    p = hue_path_share(t, meet, None, finish)
+    lead, off, leg = _meeting(path, p)
+    done = path.meet_speed * (t - meet)
+    sign = -1 if path.direction == 'reverse' else 1
+    if done < leg:
+        return (path.morning_end + sign * done) % 360
+    if done < leg + abs(off):
+        return (lead + math.copysign(done - leg, off)) % 360
+    return hue_path_hue(path, p)
+
+def hue_meeting_end(path: HuePath, meet: float, finish: float) -> float:
+    """ When the meeting that starts at *meet* has reached the day path (seconds since midnight). """
+
+    t = meet
+    for _ in range(30):
+        _, off, leg = _meeting(path, hue_path_share(t, meet, None, finish))
+        later = meet + (leg + abs(off)) / path.meet_speed
+        if abs(later - t) < 0.01:
+            return later
+        t = later
+    return t
 
 
 # ---- Ticks

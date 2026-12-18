@@ -295,6 +295,8 @@ _CURVE_BLACKBODY_TOLERANCE = 0.03
 # 'from' / 'to' gets its refresh earlier, but not more often than every _CURVE_HUE_MIN_WAIT seconds.
 _CURVE_HUE_STEP = 3
 _CURVE_HUE_MIN_WAIT = 10
+# 'hue_path' meeting (from the morning colour to the day path at meet_speed): degrees per refresh
+_CURVE_MEET_STEP = 5
 # Capability gate. What 'supported_color_modes' of a Home Assistant light must hold before the curve sends
 # it a colour temperature (Home Assistant turns one into a colour for a light without white LEDs) or the
 # colour of a glide.
@@ -427,6 +429,7 @@ class Light:
         self._curve_hue_path: Optional[lightwand_curve.HuePath] = None  # 'hue_path': the colour goes round the wheel
         self._curve_hue_times: Tuple[Optional[float], float] = (None, 0.0)  # today's 'from' (None: the start of
                                                                 # the day) and 'to' of the path, in seconds
+        self._curve_hue_until: Optional[float] = None           # 'hue_path' with a morning: when it ends today
 
         if self.lights[0].startswith('light.'):
             self.dimmable_light = True
@@ -1932,6 +1935,14 @@ class Light:
                 )
                 begin = finish = None
             self._curve_hue_times = (begin, self._curve.dimmed_by if finish is None else finish)
+            if path.has_morning:
+                until = clock(path.morning_until)
+                if until is None:
+                    self._warn_once('curve_hue_morning_no_sun',
+                        f"No sunrise or sunset for {self.lights[0]} today. Its 'hue_path' morning ends at "
+                        "'morning_until_orLater'."
+                    )
+                self._curve_hue_until = lightwand_curve.hue_morning_until(until, clock(path.morning_until_orLater))
 
     def _curve_anchor_at(self, now: datetime, night: bool) -> Tuple[Optional[float], Optional[datetime]]:
         """ When the rise of the curve starts today, in seconds since midnight. None: the night hold (the
@@ -2054,8 +2065,9 @@ class Light:
         elif recipe.hue_path:
             if recipe.colour_key is not None and self._curve_allows(recipe.colour_key):
                 begin, finish = self._curve_hue_times
-                share = lightwand_curve.hue_path_share(seconds, anchor, begin, finish)
-                xy = lightwand_curve.hue_path_xy(self._curve_hue_path, share)
+                xy = lightwand_curve.rim_xy(lightwand_curve.hue_path_hue_at(
+                    self._curve_hue_path, seconds, anchor, begin, finish, self._curve_hue_until
+                ))
                 form = 'color.xy' if recipe.colour_key == 'color' else 'xy_color'
                 values[recipe.colour_key] = lightwand_curve._write_colour(form, recipe.colour_key, xy)
         elif recipe.colour_key is not None and self._curve_allows(recipe.colour_key):
@@ -2070,8 +2082,51 @@ class Light:
         seconds = (moment - datetime.combine(moment.date(), dt_time())).total_seconds()
         anchor, _ = self._curve_anchor_at(moment, recipe.night)
         begin, finish = self._curve_hue_times
-        share = lightwand_curve.hue_path_share(seconds, anchor, begin, finish)
-        return lightwand_curve.rim_oklab_hue(lightwand_curve.hue_path_hue(self._curve_hue_path, share))
+        return lightwand_curve.rim_oklab_hue(lightwand_curve.hue_path_hue_at(
+            self._curve_hue_path, seconds, anchor, begin, finish, self._curve_hue_until
+        ))
+
+    def _curve_meeting(self, recipe: Curve, now: datetime) -> Optional[Tuple[float, float, float, float]]:
+        """ 'hue_path' with a morning: (now, start of the meeting, its end, seconds per step), all but the step
+        in seconds since midnight. The meeting is the move from the morning colour to the day path. None
+        without a morning or before the start of the day. Changes nothing. """
+
+        path, until = self._curve_hue_path, self._curve_hue_until
+        if path is None or not path.has_morning or until is None:
+            return None
+        anchor, _ = self._curve_anchor_at(now, recipe.night)
+        if anchor is None:
+            return None
+        seconds = (now - datetime.combine(now.date(), dt_time())).total_seconds()
+        meet = max(anchor, until)
+        end = lightwand_curve.hue_meeting_end(path, meet, self._curve_hue_times[1])
+        return seconds, meet, end, max(1.0, _CURVE_MEET_STEP / path.meet_speed)
+
+    def _curve_meeting_wait(self, recipe: Curve, now: datetime) -> Optional[float]:
+        """ Seconds until the next step of the meeting, or until it starts when that is before the next tick.
+        None otherwise. Changes nothing. """
+
+        meeting = self._curve_meeting(recipe, now)
+        if meeting is None:
+            return None
+        seconds, meet, end, step = meeting
+        if seconds < meet:
+            return float(math.ceil(meet - seconds)) if meet - seconds <= self._curve.interval else None
+        if seconds >= end:
+            return None
+        # Whole seconds, and no tiny last step: less than one and a half steps left go in one
+        left = end - seconds
+        return float(math.ceil(left)) if left < 1.5 * step else step
+
+    def _curve_meeting_pace(self, recipe: Curve, now: datetime) -> Optional[float]:
+        """ Seconds per step while the meeting runs, also for its last step (just after its end). None
+        otherwise. Changes nothing. """
+
+        meeting = self._curve_meeting(recipe, now)
+        if meeting is None:
+            return None
+        seconds, meet, end, step = meeting
+        return step if meet <= seconds < end + step else None
 
     def _curve_normal_entry(self) -> Optional[Tuple[list, int]]:
         """ (list, index) of the entry of the light's own automations that is active now, when it is
@@ -2347,6 +2402,10 @@ class Light:
             if hue_wait is not None:
                 hue_wait = max(_CURVE_HUE_MIN_WAIT, hue_wait)
                 wait = hue_wait if wait is None else min(wait, hue_wait)
+            # The meeting after the morning: steps of _CURVE_MEET_STEP degrees at meet_speed
+            meet_wait = self._curve_meeting_wait(recipe, now)
+            if meet_wait is not None:
+                wait = meet_wait if wait is None else min(wait, meet_wait)
         return None if wait is None else max(1, int(wait))
 
     def _curve_arm_extra(self) -> None:
@@ -2402,6 +2461,11 @@ class Light:
         wait = self._curve_next_step(refreshed, now)
         if wait is not None:
             transition = min(transition, wait)
+        if recipe.hue_path:
+            # The steps of the meeting, the last one too, go at the pace of the meeting
+            pace = self._curve_meeting_pace(refreshed, now)
+            if pace is not None:
+                transition = min(transition, pace)
         if recipe.hue_path and recipe.hold and not hold:
             # The day starts: from the end colour of the path to the start colour, slowly
             transition = self._curve.join_transition
