@@ -550,7 +550,10 @@ class Light:
             self.adaptive_switch = None
 
         curve_entries = self._curve_entries()
-        if curve_entries:
+        # 'state: adjust' without a brightness in a room or light with a 'circadian' block: the level comes
+        # from the curve
+        self._curve_adjust: bool = self._curve_adjust_wanted(config)
+        if curve_entries or self._curve_adjust:
             self._curve_setup(config, curve_entries)
 
         self._schedule_active_list()
@@ -1764,6 +1767,37 @@ class Light:
             scan(mode.motionlights, f"mode {mode.mode} motionlights")
         return found
 
+    @staticmethod
+    def _curve_adjust_entry(automation) -> bool:
+        """ True for a 'state: adjust' entry that writes no brightness: with a 'circadian' block the curve
+        gives its level. """
+
+        if not isinstance(automation, Automation) or automation.state != 'adjust':
+            return False
+        light_data = automation.light_properties.light_data or {}
+        return not any(key in light_data for key in ('brightness', 'value', 'brightness_pct'))
+
+    def _curve_adjust_wanted(self, config: LightConfig) -> bool:
+        """ True when the light's own automations have a 'state: adjust' entry without a brightness and the
+        room or the light has a 'circadian' block (not 'circadian: false' on the light). """
+
+        room_block, light_block = getattr(config, 'circadian', None) or (None, None)
+        if light_block is False or (room_block is None and not isinstance(light_block, dict)):
+            return False
+        return isinstance(self.automations, List) and any(self._curve_adjust_entry(a) for a in self.automations)
+
+    def _curve_adjust_now(self) -> bool:
+        """ True when the active entry of the light's own automations is an 'adjust' entry that takes its
+        level from the curve. Changes nothing. """
+
+        if not getattr(self, '_curve_adjust', False) or self._curve is None:
+            return False
+        try:
+            num = self.find_time(automations = self.automations)
+        except (TypeError, ValueError):
+            return False
+        return self._curve_adjust_entry(self.automations[num])
+
     def _curve_setup(self, config: LightConfig, entries: list) -> None:
         """ For a light with a 'state: circadian': its settings (defaults, the room's block, its own block),
         the WARNINGs for what a circadian entry can not do, today's anchors and the tick. """
@@ -2183,13 +2217,17 @@ class Light:
         *join*: the command gets the join transition.
         While the room is in a night mode the curve is on the night hold. Changes nothing. """
 
+        adjust = self._curve_adjust_now()
+        if current_state == 'adjust' and adjust and self._curve_adjust_entry(automations[target_num]):
+            # An 'adjust' entry without a brightness: the curve gives the level, as for 'state: circadian'
+            current_state = 'circadian'
         if current_state != 'circadian' and current_state not in _CURVE_INHERIT_STATES:
             return None, light_data
         # The circadian entry the command builds on: the active entry of its list, or of the light's own
         # automations. Its light_data is a stop of the curve
         entry = automations[target_num]
         stop_at = (automations, target_num) if entry.state == 'circadian' else self._curve_normal_entry()
-        if stop_at is None and current_state != 'circadian':
+        if stop_at is None and current_state != 'circadian' and not adjust:
             return None, light_data
 
         cfg = self._curve

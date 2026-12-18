@@ -356,7 +356,7 @@ Lightwand can be used together with the [Adaptive Lighting custom component for 
   - If no `state` is explicitly defined, the mode's default behavior applies.
 
 - **`turn_off`**: Turns the light off at the given time or in the specified mode.
-- **`adjust`**: Does not turn the light on or off, but adjusts it to the `light_data` defined for the current state. When the light is turned on by hand, the `light_data` level is applied at that moment (after `settle_time`). This is not counted as a manual change, also with `take_manual_control`.
+- **`adjust`**: Does not turn the light on or off, but adjusts it to the `light_data` defined for the current state. When the light is turned on by hand, the `light_data` level is applied at that moment (after `settle_time`). This is not counted as a manual change, also with `take_manual_control`. Without a brightness in `light_data`, in a room or light with a `circadian:` block, the level comes from the circadian curve (see Circadian lighting).
 - **`pass`**: Lightwand will apply the `light_data` as a "turn on" command, but **will not send a new command** if the light is already on. Lights running a program (e.g., "sunrise" effect in Philips Hue) will **restart the program** every time a new command is sent.
 - **`manual`**: Lightwand will **not interact** with the light in this mode. This includes motion start and motion end, and a failing `lux_constraint` or `conditions` does not turn the light off. A light with only `motionlights` also stays as it is when there is no motion, while its active motionlights state is `manual`. `manual` always wins over `motionlights`: if the active automation or mode is `manual`, motion does nothing, even if `motionlights` are defined.
 - **`lux_controlled`**: The light will be on if **lux levels are below the defined `lux_constraint`**.
@@ -414,19 +414,35 @@ Lightwand 2.6.0 and later can make the curve itself: brightness follows your day
 | Room has a `circadian:` block, light has neither `automations` nor `motionlights` | Follows the curve |
 | Light has `motionlights` (also an empty `motionlights:`) and no `automations` | As before: off without motion. Write `state: circadian` in the motion entry to get the curve during motion |
 | Light has its own `automations` | The curve only in entries with `state: circadian` |
+| `state: adjust` entry without a brightness, in a room or light with a `circadian:` block | Never turns on or off by itself. When the light is on, or turned on by hand, it gets the brightness (and colour) of the curve, and follows it |
 | `switch.` entity, `ToggleLights`, Z-Wave binary switch topic | Never by itself |
 | `circadian: false` on the light | Never by itself |
 | Room without a block | `state: circadian` still works, with the defaults and the light's own block |
 
 A plug in a light list looks like a bulb to Lightwand. In a room with a `circadian:` block, give it `circadian: false`.
 
-A mode or `motionlights` with no state of its own (or `state: lux_controlled`) builds on the curve when the entry it builds on is `state: circadian`:
+A mode or `motionlights` with no state of its own (or `state: lux_controlled`) builds on the curve when the entry it builds on is `state: circadian`, or a `state: adjust` entry without a brightness:
 - `offset` is added to the brightness of the curve.
 - A brightness in `light_data` is sent as written, the colour comes from the curve.
 - A colour in `light_data` is sent as written, the brightness comes from the curve.
 - A brightness written in a motion entry is the lowest it gets: motion never makes the light darker than the curve.
 
 A mode with `state: turn_on` (or any other state) uses its own `light_data` and takes nothing from the curve.
+
+Example: a dining table light that only modes turn on, at the brightness of the curve:
+
+```yaml
+    - lights:
+      - light.dining_table
+      automations:
+      - state: adjust          # never on or off by itself; the level comes from the curve
+      light_modes:
+        - mode: meal           # on, at the brightness of the curve
+        - mode: "more light"
+          offset: 10           # the curve + 10
+        - mode: movie
+          state: turn_off
+```
 
 #### What a light can do
 The curve only sends what a light can show.

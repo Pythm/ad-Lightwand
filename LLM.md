@@ -137,7 +137,7 @@ One `state` per entry. Without one, the mode decides (`turn_on` in `automagical`
 |---|---|
 | `turn_on` / `turn_off` | Plain on and off. The only states for plugs and switches |
 | `pass` | On with `light_data` only when the light is off, also at motion. A light that is on is left alone, so another app's program (a wake-up sunrise) is not restarted |
-| `adjust` | Never turns on or off. Adjusts a light that is on, and gives the level when it is turned on by hand. Use it instead of `pass` for "never on by motion, only off when motion ends" |
+| `adjust` | Never turns on or off. Adjusts a light that is on, and gives the level when it is turned on by hand. Use it instead of `pass` for "never on by motion, only off when motion ends". Without a brightness, in a room/light with a `circadian:` block, the level comes from the curve (and modes without a state build on it) |
 | `set_once` | Full `light_data` the first turn on of the day, then only ON, so the light keeps what someone set |
 | `remember` | Like `set_once`, but sends what was changed on the light while the entry was active (stored after `settle_time`) |
 | `manual` | Lightwand does not touch the light at all, also not at motion |
