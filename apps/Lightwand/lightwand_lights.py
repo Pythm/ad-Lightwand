@@ -393,6 +393,7 @@ class Light:
         self.active_timer_key = None
         self.adjust_active:bool = False             # last evaluated state was 'adjust'
         self.adjust_args: Optional[tuple] = None
+        self._adjust_on_handled: bool = False       # Home Assistant: the level for this turn on by hand is sent
         self._warned_once: Set[str] = set()
         self._parsed_times: dict = {}               # memo of _parse_time_cached
         self._sun_texts: dict = {}                  # today's clock time of a sun relative time -> its text in the YAML
@@ -449,6 +450,11 @@ class Light:
                 namespace = self.HASS_namespace
             )
             self.is_on = self.ADapi.get_state(self.lights[0], namespace = self.HASS_namespace) == 'on'
+            if self._has_adjust_state():
+                # State 'adjust': a turn on by hand gets the level at once, not after settle_time
+                self.ADapi.listen_state(self._adjust_on_now, self.lights[0],
+                    namespace = self.HASS_namespace
+                )
         self.is_turned_on_by_automation = self.is_on
 
         if self.lights[0].startswith('light.') and (self._has_remember or self._watch_by_hand):
@@ -2620,7 +2626,14 @@ class Light:
             self._al_controls = False
             if target.adaptive_off:
                 self.setAdaptiveLightingOff()
+            already_off = self.is_on is False and self.is_turned_on_by_automation is not True
             self.turn_off_lights()
+            if already_off and target.conditions is not None and target.conditions.lux is not None:
+                # A decision to turn off a light that is already off: nothing is sent, so no report will
+                # confirm it. It counts as done, so a turn on by hand after it is seen as by hand and the
+                # next evaluation with the same conditions does not turn the light off again.
+                # (Only decisions that store all their conditions: the next evaluation compares with them.)
+                self.automation_set = True
 
         elif action == 'on':
             self._al_controls = False
@@ -3229,6 +3242,41 @@ class Light:
                 level = 'WARNING'
             )
 
+    def _has_adjust_state(self) -> bool:
+        """ True when any entry or mode of the light has 'state: adjust'. """
+
+        def has(entries) -> bool:
+            if isinstance(entries, List):
+                return any(isinstance(a, Automation) and a.state == 'adjust' for a in entries)
+            return isinstance(entries, LightProperties) and entries.state == 'adjust'
+
+        if has(self.automations) or has(self.motionlight):
+            return True
+        return any(
+            has(mode.automations) or has(mode.light_properties) or has(mode.motionlights)
+            for mode in self.light_modes
+        )
+
+    def _adjust_on_now(self, entity, attribute, old, new, kwargs) -> None:
+        """ Home Assistant light with a 'state: adjust' entry: on / off as soon as it is reported, without
+        settle_time. A turn on by hand gets the level of the entry at once, so a brightness set by hand right
+        after it is not overwritten later: it is then a change by hand like on any other light. """
+
+        if new != 'on':
+            if new == 'off':
+                self._adjust_on_handled = False
+            return
+        if old != 'off' or self.is_on is True:
+            return
+        on_command_pending = self.is_turned_on_by_automation is True and not self.automation_set
+        if not self.adjust_active or on_command_pending or self.manual_override:
+            return
+        self.is_on = True
+        self._adjust_on_handled = True
+        automations, light_properties = self.adjust_args or (None, None)
+        self.current_light_data = {}
+        self.setLightAutomation(automations = automations, light_properties = light_properties, force_change = True)
+
     def update_isOn_lights(self, entity, attribute, old, new, kwargs) -> None:
         """ Updates isON state for light for checks and persistent storage when restarting Home Assistant. """
 
@@ -3249,6 +3297,11 @@ class Light:
     def _check_if_turned_on_manually(self, **kwargs):
 
         old_on_status = kwargs['old_on_status']
+
+        if self._adjust_on_handled and self.is_on and not old_on_status:
+            # State 'adjust': the level for this turn on by hand was sent when it was reported
+            self._adjust_on_handled = False
+            return
 
         on_command_pending = self.is_turned_on_by_automation is True and not self.automation_set
         if (
