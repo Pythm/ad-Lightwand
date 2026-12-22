@@ -235,7 +235,7 @@ An unknown key in a light entry, in a mode without an `automations` list or in a
 - The kept time is not stored over an AppDaemon restart; a player that is paused or off at start counts as off.
 - The first entry in the list that is on or still kept decides the mode (an Apple TV in its `paused_delay` above a TV that is on keeps the Apple TV's mode).
 - No log lines for media players.
-- A light whose conditions or lux fail in the media mode is turned off, unless `keep_on_conditions` pass or its media mode is `state: manual`.
+- A light whose conditions or lux fail in the media mode is turned off, unless `keep_on_conditions` pass or its media mode is `state: manual`. It turns on again in the media mode when they pass while the media mode lasts.
 
 ### Bed sensors
 - While a bed is occupied (`on` and its `constraints` true) and the room is in a night mode, every mode that would leave night (`automagical`, `morning`, `reset`, `away` ...) waits. The newest waiting mode is applied when all beds have been empty for `delay` seconds, else `automagical`. Only this room changes; Lightwand never sends a house-wide mode for it.

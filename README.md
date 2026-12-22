@@ -1083,7 +1083,7 @@ Sorted by **priority** if more than one media player is defined in a room. You c
 **Behavior**:  
 - The "media mode" will **override** automagical lighting behavior when motion is detected, during `automagical`, `reset` or `night*` modes. A media player that turns on in `morning` sets the room to `automagical` first. In other modes (`away`, `off`, your own modes) media players do nothing.
 - The first media player in the list that is on, or whose media mode is still kept, decides the mode. A light that does not define the media mode does what it does in `automagical`.
-- A light whose `conditions` or lux fail in the media mode is turned off, unless its `keep_on_conditions` are met or the media mode is `state: manual` for it.
+- A light whose `conditions` or lux fail in the media mode is turned off, unless its `keep_on_conditions` are met or the media mode is `state: manual` for it. It is turned on again in the media mode when they pass while the media mode lasts.
 - Motion is not used while a media player is on or its media mode is kept. A media player does not end a manual lock.
 
 > [!TIP]  

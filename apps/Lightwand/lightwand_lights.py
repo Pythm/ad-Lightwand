@@ -375,6 +375,7 @@ class Light:
         self._manual_look: Optional[dict] = None    # look lock: what motion sends when it turns the light on
         self._requested_mode: Optional[str] = None  # last mode the room asked for (not a media player / presence mode)
         self._overlay_request: bool = False         # the request is a media player / presence mode
+        self._media_turned_off: bool = False        # the room's media check turned the light off (lux / conditions)
         self._cmd_serial: int = 0                   # counts own on / off commands: a change by hand only counts
                                                     # when no command came after it
         self._onoff_candidate: Optional[dict] = None    # on / off by hand that waits for settle_time (MQTT)

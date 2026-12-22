@@ -997,13 +997,18 @@ class Room(Hass):
                             light.current_keep_on_Condition or
                             light.is_manual(lightmode = player.mode)
                         ):
-                            light._set_overlay_mode(player.mode, force_change = force_change, reset = force_change)
+                            # Turned off here for lux / conditions: that off stored no conditions, so the
+                            # light would dedupe against the old ones and stay off. Send the media mode again.
+                            force_light = force_change or light._media_turned_off
+                            light._media_turned_off = False
+                            light._set_overlay_mode(player.mode, force_change = force_light, reset = force_change)
                         else:
                             if force_change:
                                 light._end_manual_override('reset', resend = True)
                             if not light.manual_override:
                                 # A light in manual override is left as it is
                                 light.turn_off_lights()
+                                light._media_turned_off = True
 
                     return False
         return True
