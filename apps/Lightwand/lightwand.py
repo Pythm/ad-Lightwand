@@ -9,7 +9,7 @@ from appdaemon.plugins.hass.hassapi import Hass
 from dataclasses import replace
 import json
 import os
-from typing import Set
+from typing import Optional, Set
 
 from translations_lightmodes import translations
 from weather_data import OutdoorWeather
@@ -18,6 +18,7 @@ from lightwand_utils import _parse_mode_and_room, cancel_timer_handler, cancel_l
 from lightwand_builder import _convert_dict_to_light_spec
 from lightwand_factory import make_light
 from lightwand_config import MediaPlayer, RoomOptions, Sensor
+import lightwand_bridge
 import lightwand_curve
 
 from ast_evaluator import safe_eval_logged
@@ -42,6 +43,8 @@ class Room(Hass):
         self.weather = None
         self.json_storage = None
         self._curve_lights:list = []        # the lights that use the circadian curve
+        self._bridges:list = []             # what Zigbee2MQTT tells about its lights, one per base topic
+        self._bridge_warned: Set[str] = set()   # the lists of Zigbee2MQTT that could not be read
         self._media:list[MediaPlayer] = []  # the mediaplayers entries, in list order (first wins)
 
         self.mqtt = self.get_plugin_api('MQTT')
@@ -222,6 +225,7 @@ class Room(Hass):
             hold_off_by_hand = self.roomtype == 'bedroom',
             circadian = circadian,
         )
+        sleep_switches: list = [adaptive_sleep_mode]
         for key, kind in light_lists:
             for raw in self.args.get(key, []):
                 light = self._build_light_from_yaml(
@@ -233,7 +237,12 @@ class Room(Hass):
                 )
                 if light is not None:
                     self.roomlight.append(light)
+                    sleep_switches.append(raw.get('adaptive_sleep_mode'))
+        # Every sleep switch of the room once, also when more lights name the same one
+        self._sleep_switches: list = list(dict.fromkeys(switch for switch in sleep_switches if switch))
+        self._sleep_switches_on: Optional[bool] = None      # what they were last set to
         self._curve_lights = [light for light in self.roomlight if light._curve is not None]
+        self._listen_to_bridges(MQTT_namespace)
 
         # Makes a list of all valid modes for room
         for light in self.roomlight:
@@ -306,6 +315,7 @@ class Room(Hass):
             )
 
         # Sets lights at startup
+        self._set_sleep_switches()
         self.check_mediaplayers_off()
 
         """ This listens to events fired as MODE_CHANGE with data beeing mode = 'yourmode'
@@ -349,6 +359,52 @@ class Room(Hass):
                           weather = self.weather,
                           mqtt_plugin = mqtt_plugin,
                           ikea = ikea)
+
+    def _listen_to_bridges(self, MQTT_namespace: str) -> None:
+        """ Circadian curve: listens to the retained device and group lists of Zigbee2MQTT, which tell what
+        its lights can do. Once per list for the whole room, and nothing without such lights. """
+
+        topics = [topic for light in self._curve_lights if (topic := light._curve_bridge_topic()) is not None]
+        for base in dict.fromkeys(base for topic in topics for base in lightwand_bridge.bases(topic)):
+            bridge = lightwand_bridge.Bridge(base)
+            self._bridges.append(bridge)
+            for kind in (lightwand_bridge.DEVICES, lightwand_bridge.GROUPS):
+                list_topic = f"{base}/{kind}"
+                self.mqtt.listen_event(self._bridge_event, 'MQTT_MESSAGE',
+                    topic = list_topic,
+                    namespace = MQTT_namespace,
+                    bridge = bridge,
+                    kind = kind
+                )
+                # The broker sends the retained list to a new subscription only, and AppDaemon does not
+                # subscribe again to a topic it has: without the unsubscribe only the first room would get
+                # the list, and none after a reload. The listener comes first, so the answer is not missed.
+                try:
+                    self.mqtt.mqtt_unsubscribe(list_topic, namespace = MQTT_namespace)
+                except Exception:
+                    pass    # at worst the lights are learned from their reports
+                self.mqtt.mqtt_subscribe(list_topic, namespace = MQTT_namespace)
+
+    def _bridge_event(self, event_name, data, **kwargs) -> None:
+        """ A device or group list of Zigbee2MQTT: at start-up (retained) and when Zigbee2MQTT changes it.
+        It is read once here; every light on the curve then gets what it can do. """
+
+        bridge: lightwand_bridge.Bridge = kwargs['bridge']
+        list_topic = f"{bridge.base}/{kwargs['kind']}"
+        try:
+            if not bridge.update(kwargs['kind'], data['payload']):
+                return
+        except Exception as e:
+            if list_topic not in self._bridge_warned:
+                self._bridge_warned.add(list_topic)
+                self.log(f"Not able to read {list_topic}: {e}. What the lights can do is kept as it was.", level = 'WARNING')
+            return
+        self._bridge_warned.discard(list_topic)
+        for light in self._curve_lights:
+            topic = light._curve_bridge_topic()
+            if topic is not None:
+                answers = (bridge.abilities(topic) for bridge in self._bridges)
+                light._curve_set_abilities(next((answer for answer in answers if answer is not None), None))
 
     def _parse_bed_sensors(self):
         raw = self.args.get('bed_sensors', [])
@@ -885,6 +941,7 @@ class Room(Hass):
         """ This function is called when a sensor has new values and based upon mode and if motion is detected,
             it will either call 'setMotion' or 'setLightMode' to adjust lights based on the updated sensors. """
 
+        self._set_sleep_switches()
         if not self.check_mediaplayers_off():
             return
 
@@ -899,6 +956,20 @@ class Room(Hass):
                 light.setMotion(lightmode=self.LIGHT_MODE)
             else:
                 light.setLightMode(lightmode = self.LIGHT_MODE)
+
+    def _set_sleep_switches(self) -> None:
+        """ Adaptive Lighting: the sleep switches of the room are on in a night mode and off in any other mode.
+        Called at start and before the lights are told about a new mode. Sends only when that changes. """
+
+        night = self.LIGHT_MODE.startswith(translations.night)
+        if night == self._sleep_switches_on:
+            return
+        self._sleep_switches_on = night
+        for switch in self._sleep_switches:
+            if night:
+                self.turn_on(switch, namespace = self.HASS_namespace)
+            else:
+                self.turn_off(switch, namespace = self.HASS_namespace)
 
     def _decide_to_activate_motion(self,
                                    light,

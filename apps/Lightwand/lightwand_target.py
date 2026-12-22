@@ -61,7 +61,6 @@ class Target:
       'on'            turn on with light_data (None: plain on, the light keeps its brightness)
       'max'           turn on at full brightness (fire, wash)
       'adaptive'      turn on and hand the brightness to Adaptive Lighting
-      'sleep_on'      turn the Adaptive Lighting sleep switch on (night)
       'adjust_wait'   state 'adjust' on a light that is off: wait until it is turned on by hand
       'reenter_mode'  motion does not steer the light: setLightMode(reenter_lightmode) decides
     """
@@ -76,6 +75,8 @@ class Target:
 
     # ---- The command
     light_data: Optional[dict] = None           # 'on': final payload, after dim, offset and clamp
+    look_replay: bool = False                   # ... it is a look learned from the light ('remember', look lock):
+                                                # when it has a gradient, the order it comes back in is checked
     stop_dim: bool = False                      # stop a running dim
     dim: Optional[DimPlan] = None               # dim to start
     adaptive_off: bool = False                  # take the brightness back from Adaptive Lighting

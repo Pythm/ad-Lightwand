@@ -342,6 +342,12 @@ Nothing has to change in your YAML. What you will notice:
 - A media player's `delay` now holds the media mode on every path: motion, lux, `listen_sensors`, presence and a bed exit inside the delay no longer end it. Before, only the change to `off` waited. `on` to `unavailable` or `unknown` now waits for the `delay` too.  
 - `standby` and a media player entity that does not exist in Home Assistant now count as off. Before, they counted as on (a missing entity held the media mode for ever).  
 - New: `paused_delay` on a media player keeps the media mode for that many seconds while the player is `paused` or `idle`, for example between two episodes. Without it (default 0) `paused` and `idle` end the media mode as soon as the player reports them; before, at the next check. See Media Players.  
+- Zigbee2MQTT lights on the circadian curve: what a light can show (brightness, colour temperature, colour) is read from Zigbee2MQTT's own device and group lists, so the first command after a start has the whole look. It follows Zigbee2MQTT when you swap a bulb for a plug. See What a light can do.  
+- Changed: every `adaptive_sleep_mode` switch in a room now follows the room: on in a night mode, off in any other mode, and set to match at start. Before, only lights with `state: adaptive` turned it on.  
+- Bug fix: with `adaptive_sleep_mode` on the room, lights without `state: adaptive` were left on in a night mode. Now they are turned off, and so is a light with `state: adaptive` that Adaptive Lighting does not control when the night starts, for example after the `custom` mode.  
+- Bug fix: a light under Adaptive Lighting goes back to Adaptive Lighting when motion ends in a night mode. A light that was off goes off.  
+- Bug fixes for `remember` on Hue gradient strips (Zigbee2MQTT): a stored gradient came back the wrong way round, and was then lost when the strip reported its first colour. Only the gradient is stored now, and it is sent in the order that gives the look you set. Looks stored by an earlier version are cleaned up when they are read. The look lock of `take_manual_control` has the same fix.  
+- Bug fix for `remember`: what the light shows after a command from Lightwand itself is no longer stored as a change by hand, and neither is a look from another mode or from `custom`. After a change in `custom` the stored look is sent again. See Setting `state`.  
 
 ## 📈 Configuring Light Behavior
 
@@ -381,7 +387,7 @@ Lightwand can be used together with the [Adaptive Lighting custom component for 
 - **`manual`**: Lightwand will **not interact** with the light in this mode. This includes motion start and motion end, and a failing `lux_constraint` or `conditions` does not turn the light off. A light with only `motionlights` also stays as it is when there is no motion, while its active motionlights state is `manual`. `manual` always wins over `motionlights`: if the active automation or mode is `manual`, motion does nothing, even if `motionlights` are defined.
 - **`lux_controlled`**: The light will be on if **lux levels are below the defined `lux_constraint`**.
 - **`set_once`**: Sends the `light_data` the first time the entry turns the light on each day. After that the light is only turned on, so it comes back the way someone last set it (effect, colour, brightness). A light that is already on is left as it is. The full `light_data` is sent again the next day, and when another entry or a mode has sent its own `light_data` in between (for example a party mode), so returning to the entry restores its look. Modes that do not turn the light on (`automagical`, `away`, `off` ...) do not count. `dimrate` is not used with this state.
-- **`remember`**: Works like `set_once`, but sends what the light last showed while the entry was active, instead of the `light_data`. Lightwand stores what changed: brightness on its own, a new effect replaces the colour, and a colour or gradient change drops the effect. Until something is stored, the `light_data` is sent. Changes are only stored while the light is on and the entry steers it (not in another mode, not in `night`, `fire` or `wash`). A change is stored once the light has reported the same look for `settle_time` (default 15 seconds), so the values a light reports while it fades in are not stored; a light turned off before that keeps nothing of the change. The stored data is kept over days and restarts (see Persistent Storage).
+- **`remember`**: Works like `set_once`, but sends what the light last showed while the entry was active, instead of the `light_data`. Lightwand stores what changed: brightness on its own, a new effect replaces the colour, and a colour or gradient change drops the effect. Until something is stored, the `light_data` is sent. Changes are only stored while the light is on and the entry steers it (not in another mode, not in `night`, `fire` or `wash`). An entry under `motionlights` steers the light only while there is motion: a change after the motion has ended is not stored. A change is stored once the light has reported the same look for `settle_time` (default 15 seconds), so the values a light reports while it fades in are not stored; a light turned off before that keeps nothing of the change. The stored data is kept over days and restarts (see Persistent Storage).
 - **`circadian`**: Brightness and colour temperature come from the circadian curve. An entry that writes a brightness or a colour is a stop of the curve. See Circadian lighting below.
 
 > [!NOTE]
@@ -389,6 +395,19 @@ Lightwand can be used together with the [Adaptive Lighting custom component for 
 
 > [!IMPORTANT]
 > Anything that changes the light while a `remember` entry is active is stored, also another automation (for example a wake up light with a sunrise effect). With `set_once` the light comes back with that change on the next turn on. Set the time of the entry after the latest time such an automation can run.
+
+What `remember` does with its own commands and with changes in `custom`:
+
+- What the light shows in the first 15 seconds (or `settle_time`, when that is longer) plus the `transition` after Lightwand sent it a look is the result of that command, and is not stored. That is the first turn on of the day and the way back from another mode. After a normal turn on by motion (the light is only turned on) a change is stored right away.
+- A change in the `custom` mode is not stored. When the light has shown it for `settle_time`, or was turned off with it, the entry sends its stored look again when it takes over.
+
+On a Hue gradient strip through Zigbee2MQTT:
+
+- A gradient is stored on its own (`gradient`, up to 9 colours), without the `color` that Zigbee2MQTT reports with it. A colour, colour temperature or effect set after it replaces it.
+- Zigbee2MQTT turns a gradient round when it sets it, but not when it reports it. Lightwand sends a stored gradient in the opposite order, so the strip shows it as you set it. A `gradient` in your own `light_data` is sent as you wrote it.
+- If a later version of Zigbee2MQTT stops doing that, Lightwand notices it after it has sent a stored gradient, logs one WARNING and changes the order. Your own `light_data` you must turn round yourself.
+- The style (`mirrored`, `scattered`), scale and offset of a gradient are not stored.
+- Setting the effect that Zigbee2MQTT still reports is not seen as a change. Set another effect first.
 
 **Example**:
 ```yaml
@@ -468,7 +487,10 @@ Example: a dining table light that only modes turn on, at the brightness of the 
 The curve only sends what a light can show.
 
 - Home Assistant lights: brightness always. A colour temperature only when `supported_color_modes` has `color_temp` or a colour mode. A light with only `brightness` / `onoff` gets brightness.
-- Zigbee2MQTT lights: `brightness`, `color_temp` and `color` only after the light has reported them. An on / off plug in a light list never does: it gets a plain ON and no refreshes. A bulb that has reported nothing yet (right after a restart) gets a plain ON first, and the rest of its look as soon as it reports.
+- Zigbee2MQTT lights: `brightness`, `color_temp` and `color` when Zigbee2MQTT says the device has them. Lightwand reads Zigbee2MQTT's lists at start and when they change (`<base topic>/bridge/devices` and `<base topic>/bridge/groups`, no configuration needed). A group gets what all its members can show. An on / off plug in a light list gets a plain ON and no refreshes.
+  - A light that is not in the lists, a device with several endpoints and a group with an unknown member are learned from their own reports instead: such a bulb gets a plain ON first after a restart, and the rest of its look as soon as it reports.
+  - With several lights in one `lights` list, the first one decides.
+  - A list that can not be read gives one WARNING, and what was known is kept.
 - Z-Wave dimmer topics get the brightness as `value` (0-99), and no colour.
 - `light_data` you write yourself (stops, modes, motion) is always sent as written.
 
@@ -1195,7 +1217,7 @@ A look lock ends by itself when the light is back where Lightwand would have it:
 - A light you turned off or on by hand against the automation stays locked as before.
 
 #### Colour and effect
-A colour or effect counts as set by hand when the light has shown it for `settle_time`, it differs from the look before, and Lightwand did not send it. Reported values are compared with a tolerance, because lamps round them. An effect that Zigbee2MQTT only repeats in its payload is not a change. The next motion sends the brightness plus the colour or effect you set.
+A colour or effect counts as set by hand when the light has shown it for `settle_time`, it differs from the look before, and Lightwand did not send it. Reported values are compared with a tolerance, because lamps round them. An effect that Zigbee2MQTT only repeats in its payload is not a change. The next motion sends the brightness plus the colour or effect you set. A gradient on a Hue strip comes back in the order you set it.
 
 #### Bedrooms
 In a room with `roomtype: bedroom` a light that Lightwand has on and that you turn off by hand stays off: no motion, timed entry, lux or condition turns it on again. It ends with a new mode, `reset`, or when you turn it on by hand. This works without `take_manual_control`. Without the option, brightness and turning a light on by hand lock nothing in a bedroom.
@@ -1246,8 +1268,8 @@ You can also add a random delay `random_turn_on_delay` defined with an number, a
 
 ## 📌 Notes & Tips  
 - Use **MQTT Explorer** to find device topics.  
-- **Group Zigbee devices** in your controller to reduce network load.  
-- **Adaptive Lighting** can be used with `adaptive_switch` and `adaptive_sleep_mode`. An `adaptive_sleep_mode` set on the room is given to every light; in a night mode such a light only turns the sleep switch on and is not turned off. Put it on the lights that use `state: adaptive`.  
+- **Group Zigbee devices** in your controller to reduce network load. A Zigbee2MQTT group, or a Z-Wave group or association, is better than several lights in one `lights` list: one command for all of them, one report back, and Zigbee2MQTT tells Lightwand what the whole group can do.  
+- **Adaptive Lighting** can be used with `adaptive_switch` and `adaptive_sleep_mode`. The room turns every `adaptive_sleep_mode` switch in it on in a night mode and off in any other mode, also at start. Set it on the room, or on a light that has its own switch. In a night mode a light stays on only while Adaptive Lighting controls it (`state: adaptive`); all other lights are turned off, as in any night mode. The `custom` mode takes the light from Adaptive Lighting, so a night mode after it turns the light off. When motion ends in a night mode, the light goes back to how it was before the motion: to Adaptive Lighting, or off. After a restart in a night mode, a light with `state: adaptive` that is on is left on.  
 
 ---
 
@@ -1483,7 +1505,7 @@ key | optional | type | default | introduced in | description
 `night_lock_start` | True | time | 10:00:00 | v2.4.0 | Bedroom only. Start of the period where `automagical`/`reset` cannot take the room out of night
 `night_lock_end` | True | time | 05:00:00 | v2.4.0 | Bedroom only. End of that period
 `adaptive_switch` | True | string | | v1.3.3 | HA switch to turn on/off Adaptive Lighting
-`adaptive_sleep_mode` | True | string | | v1.3.4 | HA switch to turn on/off Adaptive Lightings sleep mode
+`adaptive_sleep_mode` | True | string | | v1.3.4 | HA switch for Adaptive Lightings sleep mode. On while the room is in a night mode, off in any other mode
 `circadian` | True | dict | | v2.6.0 | Circadian curve settings of the room. Lights without `automations` and `motionlights` follow it. See Circadian lighting
 ### Key definitions to add to motion and presence sensors
 key | optional | type | default | introduced in | description
@@ -1502,12 +1524,12 @@ key | optional | type | default | introduced in | description
 ### Key definitions to add to Lights
 key | optional | type | default | introduced in | description
 -- | -- | -- | -- | -- | --
-`lights` | False | list | | v1.0.0 | list of lights. Only the first one is watched for changes by hand
+`lights` | False | list | | v1.0.0 | list of lights. Only the first one is watched for changes by hand. For several Zigbee or Z-Wave lights a group is better (see Notes & Tips)
 `automations` | True | list | | v1.0.0 | Configure default light behaviour for 'automagical' mode with automations
 `motionlights` | True | list or dict | | v1.0.0 | Configure default light behaviour for motion detected. A list of timed entries, or one entry as a dict
 `light_modes` | True | list | | v1.0.0 | Name of mode. Define light modes to change light accordingly
 `options` | True | list or dict | room's | v1.1.5 | night_motion, dim_while_motion, take_manual_control, verify_if_executed for this light. As a dict (`take_manual_control: false`) it turns a room option off for this light
-`adaptive_switch` / `adaptive_sleep_mode` | True | string | room's | v1.3.3 | Adaptive Lighting switches for this light
+`adaptive_switch` / `adaptive_sleep_mode` | True | string | room's | v1.3.3 | Adaptive Lighting switches for this light. The room switches `adaptive_sleep_mode` with its night modes
 `enable_light_control` | True | string | | | Entity that must have `light_control_state` at start for the light to be controlled
 `light_control_state` | True | string | on | | The state `enable_light_control` must have
 `lux_constraint` | True | int | | v1.0.0 | Outdoor lux constraint

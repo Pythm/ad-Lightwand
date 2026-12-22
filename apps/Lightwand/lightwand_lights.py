@@ -88,9 +88,55 @@ _REMEMBER_COLOUR_KEYS = frozenset((
 # Effect values that mean 'no effect running'
 _NO_EFFECT = (None, '', 'none', 'None', 'off', 'stop_effect', 'finish_effect', 'stop_hue_effect')
 
+# 'remember' and the look lock on a light that shows a gradient (Hue gradient strips through Zigbee2MQTT)
+# How far the reported 'color' may be from the first colour of the reported gradient when that gradient is what
+# the light shows, CIE x and y each. The two are encoded differently, which gives about 0.01 in y.
+_GRADIENT_SHOWN_TOLERANCE = 0.02
+# Shortest time after a command with a look in which what the light reports is that command's own result.
+# A strip reports up to about 11 seconds after it is turned on.
+_OWN_LOOK_SECONDS = 15
+
+def _gradient_shown(payload: dict) -> Optional[bool]:
+    """ True when a Zigbee2MQTT light shows the gradient in its state payload. False when that gradient is an
+    old one: Zigbee2MQTT keeps it after the light got a colour, a colour temperature or an effect. While the
+    light shows a gradient its 'color' is the first colour of it. None: the payload does not tell. """
+
+    colours, color = payload.get('gradient_xy'), payload.get('color')
+    if not payload.get('gradient') or not isinstance(colours, list) or not colours:
+        return None
+    if payload.get('color_mode') == 'color_temp':
+        return False
+    try:
+        return _numbers_close(
+            (color['x'], color['y']), (colours[0]['x'], colours[0]['y']), _GRADIENT_SHOWN_TOLERANCE
+        )
+    except (TypeError, ValueError, KeyError):
+        return None
+
+def _same_gradient(a, b) -> bool:
+    """ True when two lists of hex colours are the same gradient in the same order. The light rounds the
+    colours it is sent. """
+
+    try:
+        return len(a) == len(b) and all(
+            _numbers_close(
+                [int(x[i:i + 2], 16) for i in (1, 3, 5)], [int(y[i:i + 2], 16) for i in (1, 3, 5)],
+                _LOOK_TOLERANCE['rgb']
+            )
+            for x, y in zip(a, b)
+        )
+    except (TypeError, ValueError):
+        return a == b
+
 def _remember_from_mqtt(payload: dict) -> dict:
     """ The settable look of a Zigbee2MQTT light from its state payload: brightness, effect, gradient and
-    the colour of its colour mode. Link quality, update info and the like are left out. """
+    the colour of its colour mode. Link quality, update info and the like are left out. A gradient that is
+    shown is the whole colour part ('color' only repeats its first colour), an old one is left out. """
+
+    shown = _gradient_shown(payload)
+    if shown is not None:
+        left_out = _REMEMBER_COLOUR_KEYS - {'gradient'} if shown else ('gradient', 'gradient_scene')
+        payload = {key: value for key, value in payload.items() if key not in left_out}
 
     look: dict = {}
     for key in ('brightness', 'effect', 'gradient', 'gradient_scene'):
@@ -154,7 +200,8 @@ def _look_apply(stored: dict, new: dict, changed: Set[str]) -> dict:
         if colour_changed:
             for key in _REMEMBER_COLOUR_KEYS:
                 result.pop(key, None)
-            for key in colour_changed:
+            # Always in the same order, the gradient last: the light shows the last colour it is sent
+            for key in sorted(colour_changed, key = lambda k: (k == 'gradient', k)):
                 if key in new:
                     result[key] = copy.deepcopy(new[key])
     return result
@@ -207,6 +254,8 @@ def _look_value_equal(key: str, a, b) -> bool:
             return len(a) == len(b) == 2 and _hue_saturation_close(a[0], a[1], b[0], b[1])
         if key in ('rgb_color', 'rgbw_color', 'rgbww_color'):
             return _numbers_close(a, b, _LOOK_TOLERANCE['rgb'])
+        if key == 'gradient':
+            return _same_gradient(a, b)
         if key == 'color' and isinstance(a, dict) and isinstance(b, dict):
             if all(k in a and k in b for k in ('x', 'y')):
                 return _numbers_close((a['x'], a['y']), (b['x'], b['y']), _LOOK_TOLERANCE['xy'])
@@ -408,12 +457,23 @@ class Light:
         self._remember_last_look: Optional[dict] = None  # last settled look the light reported while on
         self._remember_pending: Optional[dict] = None    # newest look waiting for settle_time: {'look', 'key'}
         self._remember_timer = None
+        self._remember_base: Optional[dict] = None  # the look changes by hand are measured from: {'key', 'look'}.
+                                                    # Only a look that settled under that 'remember' entry
+        self._own_look_until: Optional[datetime] = None # a look first reported until then is what Lightwand sent
+        self._own_look_reached: Optional[datetime] = None   # the transition of that command is over
+        self._gradient_reversed: bool = True        # Zigbee2MQTT sets a gradient in the opposite order of its report
+        self._gradient_reported: Optional[list] = None  # the last gradient in a report, also an old one
+        self._gradient_check: Optional[dict] = None # a replayed gradient whose order is not checked yet
+        self._gradient_doubt: bool = False          # the last replay came back in the sent order, without proof
         self._tag_once_entries(config)
         self._has_remember: bool = 'remember' in self._once_states.values()
         # take_manual_control: a colour / effect set by hand is found in the settled looks, as 'remember' does
         self._watch_by_hand: bool = bool(self.take_manual_control) and not getattr(config, 'toggle', None)
         self._look_serial: int = -1                 # _cmd_serial when the last look settled
         self._al_controls: bool = False             # Adaptive Lighting has the light (state 'adaptive')
+        self._al_settings: Optional[dict] = None    # the settings it was last given with that state
+        self._before_motion: Optional[Tuple[bool, Optional[dict]]] = None   # while motion steers the light: had
+                                                    # Adaptive Lighting the light before it, and with what settings
 
         # ----- Circadian curve (state 'circadian'). Filled in by _curve_setup for a light with that state;
         # a light without it never gets past '_curve is None'.
@@ -425,7 +485,10 @@ class Light:
         self._curve_extra_handler = None                        # an early tick on a steep part of the curve
         self._curve_only: Optional[str] = None                  # during a tick: the one attribute group that changed
         self._curve_colour_modes: Optional[frozenset] = None    # Home Assistant: supported_color_modes. None: not known
-        self._curve_reported: Set[str] = set()                  # Zigbee2MQTT: 'color_temp' / 'color' the light has reported
+        self._curve_reported: Set[str] = set()                  # Zigbee2MQTT: 'color_temp' / 'color' the light can show, from the
+                                                                # device list of Zigbee2MQTT, else from what it has reported
+        self._curve_listed: bool = False                        # Zigbee2MQTT: the device list answers for this light
+        self._curve_catch_up_waits: bool = False                # ... and changed before the light confirmed its last command
         self._curve_last_tick: Optional[dict] = None            # the last tick that was sent: until when its transition
                                                                 # runs, the colour before it and the colour it sent
         self._curve_wheel_until: Optional[float] = None         # colour wheel: when the morning ends today
@@ -555,6 +618,7 @@ class Light:
 
         if not self.has_adaptive_state:
             self.adaptive_switch = None
+            self.adaptive_sleep_mode = None     # the light decides nothing by it. The room switches it
 
         curve_entries = self._curve_entries()
         # 'state: adjust' without a brightness in a room or light with a 'circadian' block: the level comes
@@ -698,10 +762,18 @@ class Light:
             # Same look again (Zigbee2MQTT also reports link quality and the like): keeps the running wait
             return
         cancel_timer_handler(ADapi = self.ADapi, handler = self._remember_timer)
+        now = self.ADapi.datetime()
+        waiting = self._remember_pending
+        if waiting is not None and self._is_own_look(waiting) and now > self._own_look_until:
+            # Changed by hand before Lightwand's own look had settled: the change is measured from the own look
+            self._own_look_settled(waiting['key'], waiting['look'])
+        if shown and shown.get('gradient'):
+            self._gradient_reported = shown['gradient']
         self._remember_pending = {
             'look': copy.deepcopy(look),
             'key': self._active_remember_key() if self._has_remember else None,
             'shown': shown,
+            'at': now,
         }
         if self.settle_time <= 0:
             self._remember_timer = None
@@ -714,12 +786,97 @@ class Light:
 
         cancel_timer_handler(ADapi = self.ADapi, handler = self._remember_timer)
         self._remember_timer = None
-        self._remember_pending = None
+        pending, self._remember_pending = self._remember_pending, None
+        if pending is not None and not self._is_own_look(pending):
+            self._remember_custom_look(pending['look'], self._remember_last_look)
+
+    def _remember_own_command(self, light_data: dict) -> None:
+        """ A command goes out to the light. When it has a look (it is not a plain ON), what the light reports
+        for a while after it is the result of the command, not a change by hand. """
+
+        if not self._has_remember and not self._watch_by_hand:
+            return
+        if not any(key not in ('state', 'ON', 'transition') for key in light_data):
+            return
+        try:
+            transition = max(0.0, float(light_data.get('transition', 0) or 0))
+        except (TypeError, ValueError):
+            transition = 0.0
+        self._own_look_reached = self.ADapi.datetime() + timedelta(seconds = transition)
+        self._own_look_until = self._own_look_reached + timedelta(seconds = max(self.settle_time, _OWN_LOOK_SECONDS))
+
+    def _is_own_look(self, pending: dict) -> bool:
+        """ True when the look was first reported while the light was following a command from Lightwand. """
+
+        return self._own_look_until is not None and pending['at'] <= self._own_look_until
+
+    def _own_look_settled(self, key: Optional[str], look: dict) -> None:
+        """ The light shows what a command from Lightwand gave it. Nothing to store: it is the starting point for
+        the 'remember' entry with *key*, and what the light reports from now on is a change. """
+
+        if self.ADapi.datetime() >= self._own_look_reached:
+            self._own_look_until = None
+        # ... else a transition is still running: Zigbee2MQTT reports the end of it at once, the light later
+        self._remember_base = {'key': key, 'look': copy.deepcopy(look)} if key is not None else None
+        self._gradient_order_check(look)
+
+    def _remember_forget_full_send(self) -> None:
+        """ The light no longer shows what a 'remember' entry sent: its next turn on sends the stored look. """
+
+        if self._once_marker is not None and self._once_states.get(self._once_marker.get('key')) == 'remember':
+            self._once_marker = None
+
+    def _remember_custom_look(self, look: dict, previous: Optional[dict]) -> None:
+        """ Mode custom: the light was changed while Lightwand leaves it alone. The change is not stored; the
+        'remember' entry sends its stored look when it steers the light again. """
+
+        if self.lightmode == translations.custom and previous is not None and look != previous:
+            self._remember_forget_full_send()
+
+    def _note_replay(self, target: Target) -> None:
+        """ Before an on-command: a gradient that was learned from the light is checked when it comes back. """
+
+        gradient = target.light_data.get('gradient') if target.look_replay and target.light_data else None
+        self._gradient_check = {
+            'stored': self._look_to_send({'gradient': gradient})['gradient'],
+            'before': self._gradient_reported,
+        } if isinstance(gradient, list) else None
+
+    def _look_to_send(self, look: dict) -> dict:
+        """ light_data that makes the light show *look*, a look as the light reports it. The same the other way
+        round: what the light will report for a light_data. """
+
+        return look
+
+    def _gradient_order_check(self, look: dict) -> None:
+        """ After a replay: a gradient that comes back in the opposite order of the stored one means that
+        Zigbee2MQTT has changed how it sets a gradient. Lightwand then changes with it.
+        Zigbee2MQTT repeats an old list until the light has reported, so the list is only proof when another
+        one was reported before the replay, or when the next replay gives the same again. """
+
+        check, self._gradient_check = self._gradient_check, None
+        shown = look.get('gradient')
+        if check is None or not isinstance(shown, list):
+            return
+        if _same_gradient(shown, check['stored']) or not _same_gradient(shown, check['stored'][::-1]):
+            self._gradient_doubt = False
+            return
+        if not self._gradient_doubt and (check['before'] is None or _same_gradient(shown, check['before'])):
+            self._gradient_doubt = True
+            return
+        self._gradient_doubt = False
+        self._gradient_reversed = not self._gradient_reversed
+        self._remember_forget_full_send()
+        self.ADapi.log(
+            f"The gradient of {self.lights[0]} came back in the opposite order: Zigbee2MQTT has changed how it sets "
+            "a gradient. Lightwand changes with it, the order is right again from the next time it is sent.",
+            level = 'WARNING'
+        )
 
     def _remember_settled(self, **kwargs) -> None:
-        """ The light's look has been stable for settle_time. Stores what changed since the last settled look
-        when the same 'remember' entry steered the light when the look was reported and now.
-        The first look only sets the starting point. """
+        """ The light's look has been stable for settle_time. Stores what changed since the starting point of
+        the 'remember' entry that steered the light both when the look was reported and now. The first look
+        under an entry, and a look Lightwand sent itself, only set that starting point. """
 
         self._remember_timer = None
         pending = self._remember_pending
@@ -731,19 +888,30 @@ class Light:
         self._remember_last_look = copy.deepcopy(look)
         commanded_since = self._look_serial != self._cmd_serial
         self._look_serial = self._cmd_serial
-        if previous is None:
-            return
-        if self._watch_by_hand:
+        if previous is not None and self._watch_by_hand:
             self._look_settled_by_hand(previous, look, pending.get('shown') or {}, commanded_since)
+        key = self._active_remember_key() if self._has_remember else None
+        if key != pending['key']:
+            key = None
+        if self._is_own_look(pending):
+            self._own_look_settled(key, look)
+            return
         if not self._has_remember:
             return
-        key = self._active_remember_key()
-        if key is None or key != pending['key']:
+        base = self._remember_base
+        if key is None:
+            # Something else steers the light. A look that changed there is not measured from later
+            if base is not None and base['look'] != look:
+                self._remember_base = None
+            self._remember_custom_look(look, previous)
+            return
+        self._remember_base = {'key': key, 'look': copy.deepcopy(look)}
+        if base is None or base['key'] != key:
             return
         stored = self._remembered.get(key)
         if stored is None:
-            stored = self._once_yaml_light_data(key)
-        new_stored, changed = _remember_merge(stored, previous, look)
+            stored = self._look_to_send(self._once_yaml_light_data(key))    # as the light reports it
+        new_stored, changed = _remember_merge(stored, base['look'], look)
         if new_stored != stored:
             self._remembered[key] = new_stored
             self.ADapi.log(f"Remember {self.lights[0]} {key}: changed {sorted(changed)}, stored {new_stored}") ###
@@ -777,6 +945,8 @@ class Light:
         if not self._once_states:
             return None
         data: dict = {'remembered': copy.deepcopy(self._remembered)}
+        if not self._gradient_reversed:
+            data['gradient_reversed'] = False
         if self._once_marker is not None:
             data['last_full'] = {
                 'key': self._once_marker['key'],
@@ -796,6 +966,12 @@ class Light:
                 key: value for key, value in remembered.items()
                 if self._once_states.get(key) == 'remember' and isinstance(value, dict)
             }
+            for value in self._remembered.values():
+                if value.get('gradient'):
+                    # Stored by an earlier version: the colour next to a gradient only came from the gradient
+                    for name in _REMEMBER_COLOUR_KEYS - {'gradient'}:
+                        value.pop(name, None)
+        self._gradient_reversed = data.get('gradient_reversed') is not False
         last_full = data.get('last_full')
         if isinstance(last_full, dict) and last_full.get('key') in self._once_states:
             try:
@@ -1214,7 +1390,9 @@ class Light:
         currently selected *mode* and on the conditions that are enabled """
 
         lightmode, force_change = self._begin_request(lightmode, force_change)
-        self._apply(self._decide_target(lightmode, force_change))
+        target = self._decide_target(lightmode, force_change)
+        self._before_motion = None      # the light mode steers the light from here on
+        self._apply(target)
         self._schedule_active_list()
 
     def _decide_target(self, lightmode: str, force_change: bool, motion: bool = False) -> Target:
@@ -1263,7 +1441,8 @@ class Light:
             ):
                 return replace(kept,
                     action = 'on',
-                    light_data = copy.deepcopy(self._manual_look) or None,
+                    light_data = self._look_to_send(copy.deepcopy(self._manual_look or {})) or None,
+                    look_replay = True,
                     stop_dim = True,
                     adaptive_off = self.has_adaptive_state,
                     adjust_active = False
@@ -1297,8 +1476,7 @@ class Light:
         Returns the light mode to decide for and if the change is forced.
         A reset or a new mode name from the room ends a manual override. A mode the light does not define
         (it is stored as automagical), the same mode again, a media player mode and the presence mode do not.
-        Without motion a new light mode also stops a running dim and turns the Adaptive Lighting sleep
-        switch off when the mode is not a night mode. """
+        Without motion a new light mode also stops a running dim. """
 
         if lightmode == 'none': # Same lightmode
             return self.lightmode, force_change
@@ -1318,8 +1496,6 @@ class Light:
             force_change = True
             if not motion:
                 self._stop_dim_by_one()
-                if self.adaptive_sleep_mode is not None and not lightmode.startswith(translations.night):
-                    self.ADapi.turn_off(self.adaptive_sleep_mode, namespace = self.HASS_namespace)
         return lightmode, force_change
 
     def _eval_conditions(self) -> Conditions:
@@ -1406,7 +1582,7 @@ class Light:
                 return Target(action = 'off', lightmode = lightmode, **decided)
 
             if lightmode.startswith(translations.night):
-                return Target(action = 'sleep_on' if self.adaptive_sleep_mode is not None else 'off', lightmode = lightmode, **decided)
+                return self._night_target(lightmode, decided)
 
             if lightmode in (translations.fire, translations.wash):
                 return Target(action = 'max', lightmode = lightmode, **decided)
@@ -1427,11 +1603,49 @@ class Light:
         except Exception as error:
             return Target(error = error, **decided)
 
+    def _al_has_light(self) -> bool:
+        """ Adaptive Lighting controls the light. After a restart that is not known: with a sleep switch, a
+        light that may be on counts as controlled until Lightwand has sent it a command. """
+
+        return self._al_controls or (
+            self.adaptive_sleep_mode is not None and self._cmd_serial == 0 and self.is_on is not False
+        )
+
+    def _night_target(self, lightmode: str, decided: dict) -> Target:
+        """ A night mode the light does not define: off, unless Adaptive Lighting has the light and the room has
+        a sleep switch for it (the room turns that on). A light that motion has steered goes back to how it was
+        before the motion: to Adaptive Lighting, or off. """
+
+        off = Target(action = 'off', lightmode = lightmode, **decided)
+        if self.adaptive_sleep_mode is None:
+            return off
+        has_light = self._al_has_light()
+        if self._before_motion is not None:
+            had_light, settings = self._before_motion
+            if not had_light:
+                return off
+            if not has_light or settings != self._al_settings:
+                if settings is None and self.adaptive_switch is not None:
+                    # Not known after a restart
+                    settings = {
+                        'entity_id': self.adaptive_switch,
+                        'namespace': self.HASS_namespace,
+                        'use_defaults': 'configuration',
+                    }
+                return Target(action = 'adaptive', adaptive_settings = settings, lightmode = lightmode, **decided)
+        elif not has_light:
+            return off
+        return Target(action = 'leave', lightmode = lightmode, **decided)
+
     def setMotion(self, lightmode: str = 'none', force_change: bool = False) -> None:
         """ Sets motion lights when motion is detected. """
 
         lightmode, force_change = self._begin_request(lightmode, force_change, motion = True)
         if not self.manual_override or self._lock_kind == 'look': # Not when the light is turned on / off by hand
+            if not self.motion or self._before_motion is None:
+                # Motion takes over. A light that is not reported on yet may be off: motion must not leave it on
+                had_light = self._al_controls or (self._al_has_light() and self.is_on is True)
+                self._before_motion = (had_light, self._al_settings)
             self.motion = True
             self._apply(self._decide_target(lightmode, force_change, motion = True))
         self._schedule_active_list()
@@ -1730,10 +1944,11 @@ class Light:
 
         if self._once_full_needed(key, entry):
             light_data = decided.get('light_data')
-            if state == 'remember' and key in self._remembered:
-                light_data = copy.deepcopy(self._remembered[key])
+            learned = state == 'remember' and key in self._remembered
+            if learned:
+                light_data = self._look_to_send(copy.deepcopy(self._remembered[key]))
             decided['light_data'] = light_data or None
-            return Target(once_key = key, once_full = True, **decided)
+            return Target(once_key = key, once_full = True, look_replay = learned, **decided)
 
         sent = self._once_marker.get('data') or {}
         if (
@@ -1742,7 +1957,7 @@ class Light:
         ):
             # The full send has not reached the light yet: send it again
             decided['light_data'] = copy.deepcopy(sent)
-            return Target(once_key = key, **decided)
+            return Target(once_key = key, look_replay = self._gradient_check is not None, **decided)
 
         if self.is_on:
             return Target(action = 'leave', stop_dim = True, once_key = key, adjust_active = False)
@@ -1914,9 +2129,15 @@ class Light:
             return bool(modes & _HA_COLOUR_TEMP_MODES)
         return bool(modes & _HA_COLOUR_MODES)
 
+    def _curve_bridge_topic(self) -> Optional[str]:
+        """ Circadian curve: the topic to look the light up with in the device and group lists of Zigbee2MQTT.
+        None for a light that is not a Zigbee2MQTT light. """
+
+        return None
+
     def _curve_catch_up(self) -> None:
-        """ The light has shown it can do more than was known when its last curve command was made: a tick
-        gives it the rest of the look now. """
+        """ It is known now that the light can do more (or less) than when its last curve command was made:
+        a tick gives it the look it can show. """
 
         if self._curve_recipe is not None:
             self._cancel_timer(self._curve_extra_handler)
@@ -2487,9 +2708,10 @@ class Light:
         values, hold, store = self._curve_values(recipe, now)
         light_data = self._curve_light_data(recipe, values)
         refreshed = replace(recipe, hold = hold, anchor = store)
-        if _same_look(light_data, self.current_light_data):
-            # Nothing to send. The recipe is kept as it is now (it may have left the night hold) and the
-            # early tick is set again
+        if not light_data or _same_look(light_data, self.current_light_data):
+            # Nothing to send (also when the light was swapped for a plug: that can show nothing of the
+            # curve). The recipe is kept as it is now (it may have left the night hold) and the early tick
+            # is set again
             self._curve_store(refreshed)
             return
 
@@ -2622,6 +2844,9 @@ class Light:
                 self._stop_dim_by_one()
             if target.adaptive_off:
                 self.setAdaptiveLightingOff()
+                if self._al_controls:
+                    self._al_controls = False
+                    self._look_serial = -1      # the last look Adaptive Lighting gave is not a change by hand
 
         elif action == 'off':
             self._al_controls = False
@@ -2649,11 +2874,13 @@ class Light:
             if target.dim is not None:
                 self._start_dim(target.dim)
             if target.error is None:
+                self._note_replay(target)
                 self.turn_on_lights(light_data = target.light_data)
 
         elif action == 'adaptive':
             # Adaptive Lighting changes the look from here on: that is not a change by hand
             self._al_controls = True
+            self._al_settings = target.adaptive_settings
             self.turn_on_lights()
             if target.warn_once is not None:
                 self._warn_once(*target.warn_once)
@@ -2667,9 +2894,6 @@ class Light:
         elif action == 'max':
             self._al_controls = False
             self.turn_on_lights_at_max()
-
-        elif action == 'sleep_on':
-            self.ADapi.turn_on(self.adaptive_sleep_mode, namespace = self.HASS_namespace)
 
         elif action == 'adjust_wait':
             self.adjust_args = target.adjust_args
@@ -3024,11 +3248,12 @@ class Light:
         if wanted is None or abs(brightness - wanted) > _MANUAL_BRIGHTNESS_THRESHOLD:
             return False
         shown = self._remember_last_look or {}
+        reported = self._look_to_send(copy.deepcopy(target.light_data))     # as the light reports it
         for key, value in (self._manual_look or {}).items():
-            if key == 'brightness' or key not in target.light_data:
+            if key == 'brightness' or key not in reported:
                 continue
             # The colour as the light last showed it, else as it was set by hand
-            if not _look_value_equal(key, shown.get(key, value), target.light_data[key]):
+            if not _look_value_equal(key, shown.get(key, value), reported[key]):
                 return False
         self._end_manual_override("back at the automation's look")
         # The light shows this look, within the tolerances: what it reports next is not a change by hand
@@ -3071,12 +3296,7 @@ class Light:
         if 'look_compare' not in self._warned_once:
             # Once per light: what a look check looks like, to tune _LOOK_TOLERANCE from a live log
             self._warned_once.add('look_compare')
-            self.ADapi.log(
-                f"Look of {self.lights[0]} compared. Previous: {previous}. Now: {look}. "
-                f"Last command{' (sent since the previous look)' if commanded_since else ''}: {self.current_light_data}. "
-                f"Changed: {sorted(changed)}. By hand: {sorted(by_hand)}",
-                level = 'DEBUG'
-            )
+            self.ADapi.log(f"Look of {self.lights[0]} compared. Previous: {previous}. Now: {look}. Last command{' (sent since the previous look)' if commanded_since else ''}: {self.current_light_data}. Changed: {sorted(changed)}. By hand: {sorted(by_hand)}") ###
         if not by_hand or self.is_on is False or self._al_controls:
             return
         if self.manual_override and self._lock_kind != 'look':
@@ -3351,6 +3571,7 @@ class Light:
             self.is_turned_on_by_automation = True
             self.automation_set = False
             self._cmd_serial += 1
+            self._remember_own_command(light_data)
             self.transition_time = light_data.get('transition', 0)
 
             if self.random_turn_on_delay == 0:
@@ -3377,6 +3598,7 @@ class Light:
     def turn_on_lights_with_delay(self, **kwargs) -> None:
         """ Turns on lights with random delay. """
 
+        self._remember_own_command(kwargs['light_data'])
         self._send(kwargs['light'], kwargs['light_data'])
 
     def turn_on_lights_at_max(self) -> None:
@@ -3391,6 +3613,7 @@ class Light:
             self.setAdaptiveLightingOff()
 
         self.current_light_data = {'brightness' : 254}
+        self._remember_own_command(self.current_light_data)
         for light in self.lights:
             if light.startswith('light.'):
                 if self.random_turn_on_delay == 0:
@@ -3554,10 +3777,22 @@ class MQTTLight(Light):
         super().__init__(api, config, weather)
         self._zwave_value = _is_zwave_topic(self.lights[0])
 
+    def _look_to_send(self, look: dict) -> dict:
+        """ Zigbee2MQTT turns a gradient round when it sets it on a Hue light, but not when it reports it. A
+        reported gradient is sent in the opposite order, so the light shows it as it was. When Zigbee2MQTT
+        stops doing that, _gradient_order_check finds out. """
+
+        gradient = look.get('gradient')
+        if not self._gradient_reversed or not isinstance(gradient, list):
+            return look
+        return {**look, 'gradient': gradient[::-1]}
+
     def _curve_allows(self, key: str) -> bool:
         """ Capability gate for what the circadian curve generates. A Zigbee2MQTT light gets 'brightness',
-        'color_temp' and 'color' from the curve only after it has reported them: an on / off plug in a light
-        list never does, and gets a plain ON. A Z-Wave dimmer topic takes its value. """
+        'color_temp' and 'color' from the curve when the device list of Zigbee2MQTT says it has them
+        (_curve_set_abilities) or, when the list does not answer for the light, after it has reported them.
+        An on / off plug in a light list has none of them and gets a plain ON. A Z-Wave dimmer topic takes
+        its value. """
 
         if key == 'value':
             return 'switch_multilevel' in self.lights[0]
@@ -3568,15 +3803,46 @@ class MQTTLight(Light):
         return True
 
     def _curve_colour_known(self) -> bool:
-        """ True once the light has reported its brightness or a colour: what it has not reported by then it
-        does not have. """
+        """ True once a brightness or a colour of the light is known (device list or reports): what is not
+        known by then it does not have. """
 
         return self.dimmable_light or bool(self._curve_reported)
 
+    def _curve_bridge_topic(self) -> Optional[str]:
+        """ The first light of the list stands for all of them, as for changes by hand. """
+
+        return None if _is_zwave_topic(self.lights[0]) else self.lights[0]
+
+    def _curve_set_abilities(self, abilities) -> None:
+        """ Circadian curve: what the device and group lists of Zigbee2MQTT say the light can do ('brightness',
+        'color_temp', 'color'). It replaces what was known, so a device that is swapped follows Zigbee2MQTT,
+        and the reports of the light add nothing to it. When it changes, a light that is on by the curve gets
+        the look it can show now. None: the lists do not answer for this light; its reports tell. """
+
+        self._curve_listed = abilities is not None
+        if abilities is None:
+            return
+        dimmable = 'brightness' in abilities
+        colours = set(abilities) - {'brightness'}
+        if dimmable == self.dimmable_light and colours == self._curve_reported:
+            return
+        self.dimmable_light = dimmable
+        self._curve_reported = colours
+        # A tick only goes to a light that is on. When the last command is not confirmed yet, the catch-up
+        # is made again with the report that the light is on
+        self._curve_catch_up_waits = self._curve_recipe is not None and self.is_on is not True
+        self._curve_catch_up()
+
     def _curve_note_report(self, payload: dict) -> None:
         """ Circadian curve: what the light shows it can do with this state payload. The first time it shows
-        something new, a light that is on by the curve gets the rest of its look. """
+        something new, a light that is on by the curve gets the rest of its look. Nothing is learned when the
+        device list of Zigbee2MQTT answers for the light. """
 
+        if self._curve_listed:
+            if self._curve_catch_up_waits and payload.get('state') == 'ON':
+                self._curve_catch_up_waits = False
+                self._curve_catch_up()
+            return
         found = set()
         color_mode = payload.get('color_mode')
         if payload.get('color_temp') is not None or color_mode == 'color_temp':
@@ -3618,7 +3884,7 @@ class MQTTLight(Light):
 
         old_on_status = self.is_on
         if 'brightness' in lux_data:
-            if not self.dimmable_light:
+            if not self.dimmable_light and not self._curve_listed:
                 self.dimmable_light = True
             if 'state' in lux_data:
                 self.is_on = lux_data['state'] == 'ON'
@@ -3682,6 +3948,7 @@ class MQTTLight(Light):
             self.is_turned_on_by_automation = True
             self.automation_set = False
             self._cmd_serial += 1
+            self._remember_own_command(light_data)
             self.transition_time = light_data.get('transition', 0)
 
             for light in self.lights:
@@ -3729,6 +3996,7 @@ class MQTTLight(Light):
             self.setAdaptiveLightingOff()
 
         self.current_light_data = {'brightness' : 254}
+        self._remember_own_command(self.current_light_data)
 
         for light in self.lights:
             light_data:dict = {}
@@ -3942,6 +4210,7 @@ class SequencedSendMixin:
         if self.is_turned_on_by_automation is True and (not self.manual_override or self._lock_kind == 'look'):
             # A step is a command of its own: what the light reports next is its answer
             self._cmd_serial += 1
+            self._remember_own_command(kwargs['light_data'])
             if self.manual_override:
                 # Look lock: a step of the manual look that motion sent
                 super()._send(kwargs['light'], kwargs['light_data'])
