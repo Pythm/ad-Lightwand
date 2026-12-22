@@ -168,7 +168,7 @@ An unknown key in a light entry, in a mode without an `automations` list or in a
 
 - `light_data` with only colour keys or only `effect` turns the light on and keeps the brightness.
 - Brightness is 1-254. Z-Wave `value` is 0-99 (a higher value is sent as 99).
-- `dimrate: N` in an entry dims from the previous entry's brightness by 1 every N minutes. When the entry has an `effect`, each step sends only the brightness (and the `transition`, if set), so the effect keeps running. A light that is not on gets the whole `light_data`.
+- `dimrate: N` in an entry dims from the previous entry's brightness by 1 every N minutes. When the entry has an `effect`, each step sends only the brightness (and the `transition`, if set), so the effect keeps running (v2.6.0; before, every step started the effect again). A light that is not on gets the whole `light_data`.
 - Tip: the Hue effect `sunset` starts from the brightness the light gets or already has, and dims down from it. The user is free to set a `brightness` together with it.
 
 ## Light lists and their keys
@@ -236,7 +236,7 @@ An unknown key in a light entry, in a mode without an `automations` list or in a
 - The kept time is not stored over an AppDaemon restart; a player that is paused or off at start counts as off.
 - The first entry in the list that is on or still kept decides the mode (an Apple TV in its `paused_delay` above a TV that is on keeps the Apple TV's mode).
 - No log lines for media players.
-- A light whose conditions or lux fail in the media mode is turned off, unless `keep_on_conditions` pass or its media mode is `state: manual`. It turns on again in the media mode when they pass while the media mode lasts.
+- A light whose conditions or lux fail in the media mode is turned off, unless `keep_on_conditions` pass or its media mode is `state: manual`. It turns on again in the media mode when they pass while the media mode lasts (v2.6.0; before, it stayed off until the media mode changed).
 
 ### Bed sensors
 - While a bed is occupied (`on` and its `constraints` true) and the room is in a night mode, every mode that would leave night (`automagical`, `morning`, `reset`, `away` ...) waits. The newest waiting mode is applied when all beds have been empty for `delay` seconds, else `automagical`. Only this room changes; Lightwand never sends a house-wide mode for it.
