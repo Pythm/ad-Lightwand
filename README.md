@@ -338,6 +338,10 @@ Nothing has to change in your YAML. What you will notice:
 - New: a `state: adjust` entry without a brightness, in a room or light with a `circadian:` block, takes its level from the curve.  
 - New tool: `tools/lightwand_preview.py` plays a colour wheel day on your lights in a few minutes (see Preview).  
 - Bug fix: a presence tracker without `delay` now holds the `presence` mode for 600 seconds (10 minutes) after it comes home. Since 2.0.0 the default was 0, so the `presence` light mode ended at once and was never seen. A `delay` you set yourself is unchanged; set `delay: 0` to keep the old behaviour.  
+- Media players: Lightwand now sees every change into or out of an on state at once, from any state, also from `unavailable` or `unknown` and from `idle` or `paused` to `playing`. Before, it only reacted to exactly `off` to `on` and `on` to `off`; anything else was seen at the next check (motion, lux, mode).  
+- A media player's `delay` now holds the media mode on every path: motion, lux, `listen_sensors`, presence and a bed exit inside the delay no longer end it. Before, only the change to `off` waited. `on` to `unavailable` or `unknown` now waits for the `delay` too.  
+- `standby` and a media player entity that does not exist in Home Assistant now count as off. Before, they counted as on (a missing entity held the media mode for ever).  
+- New: `paused_delay` on a media player keeps the media mode for that many seconds while the player is `paused` or `idle`, for example between two episodes. Without it (default 0) `paused` and `idle` end the media mode as soon as the player reports them; before, at the next check. See Media Players.  
 
 ## 📈 Configuring Light Behavior
 
@@ -823,7 +827,7 @@ Configure `motionlights` to define how lights react to motion detection.
 > When motion is active, the light will **not dim down**. Motion detection will also **not reduce brightness** if another mode sets brightness higher.  
 
 > [!NOTE]  
-> Motion detection is **deactivated** while a **media player is on**, in `off` and `custom`, in a night mode (unless `night_motion`), and in `away` (unless `roomtype: hallway` or `outdoor`). A light without `motionlights` never reacts to motion.  
+> Motion detection is **deactivated** while a **media player is on** (or its `delay` / `paused_delay` runs), in `off` and `custom`, in a night mode (unless `night_motion`), and in `away` (unless `roomtype: hallway` or `outdoor`). A light without `motionlights` never reacts to motion.  
 
 ---
 
@@ -1057,26 +1061,40 @@ For **presence tracking**, define the trackers in the `presence` section (`track
 
 ### 📺 Media Players  
 
-Sorted by **priority** if more than one media player is defined in a room. You can use any entity that reports `on` and `off` (e.g., sensors, switches, media players). Lightwand reacts when it changes from `off` to `on` and from `on` to `off`; other states such as `playing` or `standby` are only used when the state is checked.  
+Sorted by **priority** if more than one media player is defined in a room. You can use any entity (media players, switches, sensors). Lightwand reacts at once when it goes into or out of an on state, from any state.  
 
 - Define the **mode name** for each media player.  
 - Define `light_data` in `light_modes` for the corresponding mode.  
 
+**States**:  
+- **Paused**: `paused` and `idle`.  
+- **Off**: `off`, `standby`, `unavailable`, `unknown`, and an entity that does not exist in Home Assistant.  
+- **On**: every other state (`on`, `playing`, `buffering` ...).  
+
+**Keeping the media mode after the player stops**:  
+- `delay` (seconds, default 0): the media mode is kept for this long after the player goes to an off state. Use it for a TV that reports `on` again shortly after it is turned off, so the lights do not go up, down and up again.  
+- `paused_delay` (seconds, default 0): the media mode is kept for this long after the player goes from playing to `paused` or `idle`. Use it for an Apple TV, Chromecast or similar, so the room stays in the media mode between two episodes or in a short pause.  
+- From paused to off, the `delay` starts at that moment and replaces the `paused_delay` (with `delay: 0` the media mode ends at once). A player that wakes up from off to `idle` or `paused` keeps a `delay` that is running and does not start `paused_delay`: nothing was playing.  
+- Changes inside one group (`paused` and `idle`, or `off` and `unknown`) change nothing.  
+- Back in an on state while the media mode is kept: it simply continues, nothing is sent.  
+- While the media mode is kept the room acts as if the player is on: motion, lux, `listen_sensors`, presence and a bed exit do not end it. Mode events work as always (see below); in `automagical`, `reset` and `night*` the media mode is kept until the time runs out.  
+- The time is not kept over an AppDaemon restart: a player that is paused or off at start counts as off.  
+
 **Behavior**:  
 - The "media mode" will **override** automagical lighting behavior when motion is detected, during `automagical`, `reset` or `night*` modes. A media player that turns on in `morning` sets the room to `automagical` first. In other modes (`away`, `off`, your own modes) media players do nothing.
-- A media player counts as on in every state except `off`, `idle`, `paused`, `unavailable` and `unknown`. Lightwand only reacts to a change from exactly `off` to `on` and from `on` to `off`; a media player that goes from `idle` to `playing` is only seen at the next check (motion, mode, lux). For a TV or a console, a sensor or a template that reports `on` / `off` works best.
-- The first media player in the list that is on decides the mode. A light that does not define the media mode does what it does in `automagical`.
+- The first media player in the list that is on, or whose media mode is still kept, decides the mode. A light that does not define the media mode does what it does in `automagical`.
 - A light whose `conditions` or lux fail in the media mode is turned off, unless its `keep_on_conditions` are met or the media mode is `state: manual` for it.
-- Motion is not used while a media player is on. A media player does not end a manual lock.
+- Motion is not used while a media player is on or its media mode is kept. A media player does not end a manual lock.
 
 > [!TIP]  
-> Define a `delay` for media players that report `on` states shortly after being turned off. This prevents lights from dimming up and down repeatedly.  
+> An Apple TV goes to `idle` or `paused` between two episodes, mostly for less than 5 minutes: `paused_delay: 300` keeps the movie light. A TV that reports `on` shortly after being turned off: `delay: 30`.  
 
 **Example**:  
 ```yaml
   mediaplayers:
-    - mediaplayer: binary_sensor.yourXboxGamerTag
-      mode: pc
+    - mediaplayer: media_player.apple_tv
+      mode: movie
+      paused_delay: 300
     - mediaplayer: media_player.tv
       mode: tv
       delay: 30
@@ -1215,7 +1233,7 @@ Add delays to avoid network congestion when the whole house changes mode at once
 ```
 - `mode_turn_off_delay` (seconds, default 0) is used for `away`, `off` and `night`. `mode_turn_on_delay` (default 0) for `automagical` and `morning`. Other modes, night variants like `nightKid`, and `fire` have no delay.
 - A new mode cancels a delay that is still running.
-- Motion end, presence, a media player turning off and a change of a `listen_sensors` entity do not wait for a running delay: they apply the current mode at once.
+- Motion end, presence, the end of a media mode and a change of a `listen_sensors` entity do not wait for a running delay: they apply the current mode at once.
 
 ##### Add delay to every change
 You can also add a random delay `random_turn_on_delay` defined with an number, and the lights in the room, will be turned on/off randomly between zero and the given number in seconds. This applies to every change, including motion.
@@ -1289,14 +1307,18 @@ livingroom:
     - tracker: person.yourself
       delay: 60
       tracker_constraints: "self.now_is_between('06:30:00', '22:00:00') "
-  # Media players. Sorted by priority if more than one mediaplayer is defined in room. Can be any sensor or switch with on/off state
+  # Media players. Sorted by priority if more than one mediaplayer is defined in room. Can be any media player, sensor or switch
   # Define name of mode here and define light attributes in 'light_modes'
+  # paused_delay: seconds the mode is kept while paused / idle. delay: seconds it is kept after the player is off
   mediaplayers:
-    - mediaplayer: binary_sensor.yourXboxGamerTag
-      mode: pc
+    - mediaplayer: media_player.apple_tv
+      mode: movie
+      paused_delay: 300
     - mediaplayer: media_player.tv
       mode: tv
       delay: 30
+    - mediaplayer: binary_sensor.yourXboxGamerTag
+      mode: pc
   # Bed sensors keep the room in night until the bed is exited
   bed_sensors:
     - sensor: binary_sensor.bed_occupied
@@ -1376,6 +1398,8 @@ livingroom:
               brightness: 60
         - mode: pc
           state: turn_off
+        - mode: movie
+          state: turn_off
         - mode: tv
           state: lux_controlled
           offset: -50
@@ -1443,7 +1467,7 @@ key | optional | type | default | introduced in | description
 `OutLuxMQTT_2` | True | MQTT sensor | | v1.0.3 | Secondary Lux detection via MQTT
 `RoomLuxMQTT` | True | string | | v1.0.0 | MQTT lux sensor for lux control and constraint
 `RoomLux_sensor` | True | string | | v1.0.0 | HA Lux sensor for lux control and constraint
-`mediaplayers` | True | list | | v1.0.0 | Media players sorted by priority if more than one mediaplayer is defined. Each entry: `mediaplayer` (entity), `mode` (the light mode to use) and `delay` (seconds the player must be off, default 0)
+`mediaplayers` | True | list | | v1.0.0 | Media players sorted by priority if more than one mediaplayer is defined. Each entry: `mediaplayer` (entity), `mode` (the light mode to use), `delay` and `paused_delay`. See Key definitions for media players
 `motion_sensors` | True | dict | | v1.0.0 | HA Motion sensors
 `MQTT_motion_sensors` | True | dict | | v1.0.0 | MQTT motion sensors
 `presence` | True | dict | | v1.0.0 | HA Presence detection
@@ -1468,6 +1492,13 @@ key | optional | type | default | introduced in | description
 `delay` | True | int | 0 | v1.0.0 | Input delay in seconds before light turns back from motion to current mode. Bed sensors use the same key and default. Presence trackers use the same key with default 600: how long the `presence` mode is held after the tracker comes home
 `motion_constraints` | True | string | | v1.0.0 | if statement that must be true for motion to activate. Inherits Appdaemon API to self. `constraints` also works. In `presence` the key is `tracker_constraints` (or `constraints`)
 `bed_sensors` | True | list | | v1.1.6 | Room key. Each entry is a sensor id or a dict with `sensor`, `delay` and `constraints`. The room waits until the bed is exited to leave night
+### Key definitions for media players
+key | optional | type | default | introduced in | description
+-- | -- | -- | -- | -- | --
+`mediaplayer` | False | entity | | v1.0.0 | Media player, switch or sensor. Paused: `paused`, `idle`. Off: `off`, `standby`, `unavailable`, `unknown` or a missing entity. Every other state is on
+`mode` | False | string | | v1.0.0 | Light mode used while the player is on
+`delay` | True | int | 0 | v1.0.0 | Seconds the media mode is kept after the player goes to an off state (counted from that moment). Stops lights going up and down when a TV reports `on` again just after it was turned off. Since v2.6.0 it holds on every path (motion, lux, presence)
+`paused_delay` | True | int | 0 | v2.6.0 | Seconds the media mode is kept after the player goes from on to `paused` or `idle`. From paused to off the `delay` takes over from that moment
 ### Key definitions to add to Lights
 key | optional | type | default | introduced in | description
 -- | -- | -- | -- | -- | --

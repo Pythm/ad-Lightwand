@@ -17,7 +17,7 @@ from weather_data import OutdoorWeather
 from lightwand_utils import _parse_mode_and_room, cancel_timer_handler, cancel_listen_handler
 from lightwand_builder import _convert_dict_to_light_spec
 from lightwand_factory import make_light
-from lightwand_config import RoomOptions, Sensor
+from lightwand_config import MediaPlayer, RoomOptions, Sensor
 import lightwand_curve
 
 from ast_evaluator import safe_eval_logged
@@ -25,6 +25,11 @@ from ast_evaluator import safe_eval_logged
 MOTION = ('on', 'open')
 NOT_A_STATE = ('unavailable', 'unknown', None)
 PRESENCE_DELAY = 600                    # seconds the 'presence' mode is held when 'delay' is not given
+# Media player states: paused / idle hold the media mode for 'paused_delay', the off states for 'delay'.
+# Every other state (on, playing, buffering ...) is on. A missing entity (None) is off.
+MEDIA_ON, MEDIA_PAUSED, MEDIA_OFF = 0, 1, 2
+MEDIA_GROUP = {'paused': MEDIA_PAUSED, 'idle': MEDIA_PAUSED,
+               'off': MEDIA_OFF, 'standby': MEDIA_OFF, 'unavailable': MEDIA_OFF, 'unknown': MEDIA_OFF, None: MEDIA_OFF}
 _legacy_language_warned:bool = False
 
 class Room(Hass):
@@ -37,6 +42,7 @@ class Room(Hass):
         self.weather = None
         self.json_storage = None
         self._curve_lights:list = []        # the lights that use the circadian curve
+        self._media:list[MediaPlayer] = []  # the mediaplayers entries, in list order (first wins)
 
         self.mqtt = self.get_plugin_api('MQTT')
         # Namespaces for HASS and MQTT
@@ -280,21 +286,14 @@ class Room(Hass):
                 namespace = self.HASS_namespace
             )
 
-        # Media players for setting mediaplayer mode
+        # Media players for setting mediaplayer mode. A window is not kept over a restart.
         for mediaplayer in self.mediaplayers:
-            delay = mediaplayer.get('delay', 0)
-            self.listen_state(self.media_on, mediaplayer['mediaplayer'],
-                new = 'on',
-                old = 'off',
+            player = MediaPlayer.from_yaml(mediaplayer)
+            player.group = MEDIA_GROUP.get(self.get_state(player.entity, namespace = self.HASS_namespace), MEDIA_ON)
+            self._media.append(player)
+            self.listen_state(self._media_change, player.entity,
                 namespace = self.HASS_namespace,
-                mode = mediaplayer['mode']
-            )
-            self.listen_state(self.media_off, mediaplayer['mediaplayer'],
-                new = 'off',
-                old = 'on',
-                duration = delay,
-                namespace = self.HASS_namespace,
-                mode = mediaplayer['mode']
+                player = player
             )
 
         # Verifies your room names
@@ -927,6 +926,54 @@ class Room(Hass):
         return bool(light.motionlight)
 
         # Media Player / sensors
+    def _media_change(self, entity, attribute, old, new, **kwargs) -> None:
+        """ A media player changed state. Only a move between the groups on / paused / off does anything.
+            On -> paused starts the paused window (paused_delay), on -> off the off window (delay), paused -> off
+            replaces a paused window with the off window. Off -> paused keeps a running window. While a window
+            runs the room keeps the media mode; back on inside it cancels the window. """
+
+        player: MediaPlayer = kwargs['player']
+        group = MEDIA_GROUP.get(new, MEDIA_ON)
+        if group == player.group:
+            return
+        was = player.group
+        player.group = group
+
+        if group == MEDIA_ON:
+            if player.handler is not None:
+                cancel_timer_handler(ADapi = self, handler = player.handler)
+                player.handler = None
+            player.paused_window = False
+            self.media_on(entity, attribute, old, new, {})
+            return
+
+        if was == MEDIA_ON:
+            window = player.paused_delay if group == MEDIA_PAUSED else player.delay
+        elif group == MEDIA_OFF and player.paused_window:
+            window = player.delay
+            cancel_timer_handler(ADapi = self, handler = player.handler)
+            player.handler = None
+            player.paused_window = False
+        else:
+            # Off -> paused keeps a running window. Without a window the player was not in media
+            return
+
+        if window > 0:
+            player.paused_window = group == MEDIA_PAUSED
+            player.handler = self.run_in(self._media_window_end, window, player = player)
+        else:
+            self.media_off(entity, attribute, old, new, {})
+
+    def _media_window_end(self, **kwargs) -> None:
+        """ The player has been paused / off for its window: the media mode ends. """
+
+        player: MediaPlayer = kwargs['player']
+        if player.group == MEDIA_ON:
+            return
+        player.handler = None
+        player.paused_window = False
+        self.media_off(player.entity, 'state', None, None, {})
+
     def media_on(self, entity, attribute, old, new, kwargs) -> None:
         if self.LIGHT_MODE == translations.morning:
             self.LIGHT_MODE = translations.automagical
@@ -941,15 +988,16 @@ class Room(Hass):
             If not it updates lightmode to the first detected media player. """
 
         if self.LIGHT_MODE in (translations.automagical, translations.reset) or self.LIGHT_MODE.startswith(translations.night):
-            for mediaplayer in self.mediaplayers:
-                if self.get_state(mediaplayer['mediaplayer'], namespace = self.HASS_namespace) not in ('off', 'idle', 'paused', 'unavailable', 'unknown'):
+            for player in self._media:
+                # On, or paused / off inside its window
+                if player.group == MEDIA_ON or player.handler is not None:
                     force_change = self.LIGHT_MODE == translations.reset
                     for light in self.roomlight:
                         if ((light.checkConditions(light.conditions) and light.checkLuxConstraints()) or
                             light.current_keep_on_Condition or
-                            light.is_manual(lightmode = mediaplayer['mode'])
+                            light.is_manual(lightmode = player.mode)
                         ):
-                            light._set_overlay_mode(mediaplayer['mode'], force_change = force_change, reset = force_change)
+                            light._set_overlay_mode(player.mode, force_change = force_change, reset = force_change)
                         else:
                             if force_change:
                                 light._end_manual_override('reset', resend = True)

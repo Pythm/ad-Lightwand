@@ -27,7 +27,7 @@ Ask these before you write a room. Never decide them from entity names or areas 
 9. **Motion:** which sensors, how long the light stays on after motion (`delay`), and should motion work at night (`night_motion`)?
 10. **Presence:** whose trackers count for this room, and should the room go `away` when they all leave? Is there a welcome-home look (`presence` mode)?
 11. **Bed sensors** (bedrooms): which sensor, and should the room stay in night until the bed is empty?
-12. **Media players:** which entity, and which light mode while it is on? Does it report `on` / `off`, or `idle` / `playing` (see Media players)?
+12. **Media players:** which entity, and which light mode while it is on? Does it report only `on` / `off` (TV: does it report `on` again just after being turned off? then `delay`), or `playing` / `paused` / `idle` (Apple TV, Chromecast: keep the mode between episodes? then `paused_delay`, e.g. 300)? See Media players.
 13. **Lux:** should the light stay off when it is bright outside (`lux_constraint`) or in the room (`room_lux_constraint`)? At which lux? Does this room face another side of the house than the ad-Weather sensors (only then a room `OutLux_sensor`)?
 14. **Conditions:** should a light only turn on when someone is home, a switch is on, or similar? Which entities?
 
@@ -50,7 +50,7 @@ Ask these before you write a room. Never decide them from entity names or areas 
 | `MQTT_motion_sensors` | MQTT topic | Payload with `occupancy`, `value` (Z-Wave 8 / 0) or `contact` |
 | `presence` | `person.*`, `device_tracker.*` | State `home` |
 | `bed_sensors` | `binary_sensor.*` (`on` = occupied) | Bed or pressure sensor |
-| `mediaplayers` | any entity with `on` / `off` | `media_player.*`, `binary_sensor.*`, `switch.*`, a template sensor |
+| `mediaplayers` | any entity; on = every state except paused (`paused`, `idle`) and off (`off`, `standby`, `unavailable`, `unknown`) | `media_player.*`, `binary_sensor.*`, `switch.*` |
 | `OutLux_sensor`, `RoomLux_sensor` | `sensor.*` in `lx` | Device class `illuminance` |
 | `OutLuxMQTT`, `RoomLuxMQTT` | MQTT topic | Payload with `illuminance` or `value` |
 | `selector_input` | `input_select.*` | Lightwand writes its options |
@@ -100,7 +100,7 @@ A room without any light list starts, but does nothing.
 | `MQTT_motion_sensors` | none | Same keys, with a topic |
 | `presence` | none | List of `tracker` (or `sensor`), `delay` (600), `tracker_constraints` (or `constraints`) |
 | `bed_sensors` | none | List of `sensor`, `delay` (0), `constraints`, or plain entity ids |
-| `mediaplayers` | none | List of `mediaplayer`, `mode`, `delay` (0). The first in the list that is on wins |
+| `mediaplayers` | none | List of `mediaplayer`, `mode`, `delay` (0, seconds the mode is kept after the player goes off), `paused_delay` (0, v2.6.0, seconds it is kept after playing -> `paused` / `idle`). The first in the list that is on, or still kept, wins |
 | `OutLux_sensor`, `OutLux_sensor_2`, `OutLuxMQTT`, `OutLuxMQTT_2` | none | Only for a room on another side of the house than the ad-Weather sensors. `_2` is a second sensor: never configure it without the first |
 | `RoomLux_sensor` / `RoomLuxMQTT` | none | One room lux sensor |
 | `listen_sensors` | none | Entities used in `conditions`; a change re-evaluates the lights |
@@ -208,12 +208,12 @@ An unknown key in a light entry, in a mode without an `automations` list or in a
 ### Mode delays
 
 - `mode_turn_off_delay` is used for `away`, `off` and `night`; `mode_turn_on_delay` for `automagical` and `morning`. Night variants (`nightKid`), `fire` and other modes have none. They exist to avoid flooding Zigbee / Z-Wave when the whole house changes mode.
-- A new mode cancels a running delay. Motion end, presence, a media player turning off and `listen_sensors` changes apply the current mode at once, without waiting.
+- A new mode cancels a running delay. Motion end, presence, the end of a media mode and `listen_sensors` changes apply the current mode at once, without waiting.
 
 ## Motion, presence, media players and beds
 
 ### Motion
-- Motion is used only when the light has `motionlights`, and not in `off`, `custom`, a night mode (unless `night_motion`), `away` (unless `roomtype: hallway` / `outdoor`), or while a media player is on.
+- Motion is used only when the light has `motionlights`, and not in `off`, `custom`, a night mode (unless `night_motion`), `away` (unless `roomtype: hallway` / `outdoor`), or while a media player is on or its `delay` / `paused_delay` runs.
 - A Home Assistant sensor is motion when `on` or `open`. Every other state, also `unavailable` / `unknown`, is no motion and starts the `delay` countdown (intentional).
 - Motion never makes a light darker (unless `dim_while_motion`). In a mode, motion uses the mode's own `motionlights` if it has them; otherwise the light's `motionlights`, but the mode's look stays when it is brighter. A mode with `state: manual` or `pass`, or with `noMotion: true`, ignores motion.
 - A mode with only `motionlights` keeps the light off without motion. `state: turn_off` in `automations` together with `motionlights` means off when there is no motion (by design).
@@ -227,7 +227,14 @@ An unknown key in a light entry, in a mode without an `automations` list or in a
 
 ### Media players
 - Used only while the room is in `automagical`, `reset` or a night mode. A media player turning on in `morning` sets the room to `automagical` first.
-- On = any state except `off`, `idle`, `paused`, `unavailable`, `unknown`. Lightwand reacts only to `off` -> `on` and `on` -> `off` (the off must last `delay`). A `media_player` that goes `idle` -> `playing` is only seen at the next check: suggest a template or binary sensor with `on` / `off`.
+- Three groups (fixed, no key): paused = `paused`, `idle`; off = `off`, `standby`, `unavailable`, `unknown`, or an entity that does not exist; on = every other state (`on`, `playing`, `buffering` ...). Lightwand reacts at once to any move into or out of the on group, from any state. No template sensor is needed for a `media_player`.
+- `delay` (default 0): the media mode is kept for that many seconds after the player enters the off group (counted from that moment; `on` -> `unavailable` waits too). Use it for a TV that reports `on` again just after it was turned off.
+- `paused_delay` (default 0, v2.6.0): the media mode is kept for that many seconds after on -> paused. 0 = paused / idle end the media mode at once. Apple TV, Chromecast: suggest `paused_delay: 300` (most gaps between two episodes are shorter).
+- Paused -> off: `delay` starts at that moment and replaces the paused time (`delay: 0` ends the mode at once). Off -> paused (a player that wakes up to `idle`): a running `delay` is kept, `paused_delay` is not started. Changes inside one group do nothing. Back to on while the mode is kept: it continues, nothing is sent.
+- While the mode is kept, every path treats the player as on: motion start and end, lux, `listen_sensors`, presence, bed exit. Mode events are unchanged: in `automagical`, `reset` and night modes the media mode is kept until the time ends; other modes apply at once.
+- The kept time is not stored over an AppDaemon restart; a player that is paused or off at start counts as off.
+- The first entry in the list that is on or still kept decides the mode (an Apple TV in its `paused_delay` above a TV that is on keeps the Apple TV's mode).
+- No log lines for media players.
 - A light whose conditions or lux fail in the media mode is turned off, unless `keep_on_conditions` pass or its media mode is `state: manual`.
 
 ### Bed sensors

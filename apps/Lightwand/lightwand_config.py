@@ -28,6 +28,26 @@ class Sensor(BaseModel):
         return cls(**d)
 
 @dataclass
+class MediaPlayer:
+    """ One entry of a room's `mediaplayers` list, and what the room keeps for it while it runs. """
+    entity: str
+    mode: str
+    delay: int = 0                  # seconds the media mode is kept after the player went to an off state
+    paused_delay: int = 0           # seconds the media mode is kept after the player went from on to paused / idle
+    group: Optional[int] = None     # group of the last state seen (on / paused / off, see lightwand.py)
+    handler: Any = None             # timer of the running window, None: no window
+    paused_window: bool = False     # the running window is the paused window
+
+    @classmethod
+    def from_yaml(cls, d: Mapping[str, Any]) -> 'MediaPlayer':
+        return cls(
+            entity = d['mediaplayer'],
+            mode = d['mode'],
+            delay = int(d.get('delay', 0) or 0),
+            paused_delay = int(d.get('paused_delay', 0) or 0),
+        )
+
+@dataclass
 class LightMode:
     mode: str = 'none'
     noMotion: bool = False
