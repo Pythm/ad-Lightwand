@@ -168,7 +168,8 @@ An unknown key in a light entry, in a mode without an `automations` list or in a
 
 - `light_data` with only colour keys or only `effect` turns the light on and keeps the brightness.
 - Brightness is 1-254. Z-Wave `value` is 0-99 (a higher value is sent as 99).
-- `dimrate: N` in an entry dims from the previous entry's brightness by 1 every N minutes.
+- `dimrate: N` in an entry dims from the previous entry's brightness by 1 every N minutes. When the entry has an `effect`, each step sends only the brightness (and the `transition`, if set), so the effect keeps running. A light that is not on gets the whole `light_data`.
+- Tip: the Hue effect `sunset` starts from the brightness the light gets or already has, and dims down from it. The user is free to set a `brightness` together with it.
 
 ## Light lists and their keys
 

@@ -411,6 +411,7 @@ class Light:
         self.has_adaptive_state:bool = False
         self.lightmode:str = 'none'
         self.dimHandler = None
+        self._dim_brightness_only: bool = False     # during a dim step while an effect runs
         self.dimmable_light:bool = False
         self.motion:bool = False
         self.is_on:bool = None
@@ -3053,7 +3054,7 @@ class Light:
                     light_data['brightness'] -= 1
                 else:
                     light_data['brightness'] = self.brightness - 1
-                self.turn_on_lights(light_data = light_data)
+                self._send_dim_step(light_data)
                 return
         self._stop_dim_by_one()
 
@@ -3070,9 +3071,30 @@ class Light:
                     light_data['brightness'] += 1
                 else:
                     light_data['brightness'] = self.brightness + 1
-                self.turn_on_lights(light_data = light_data)
+                self._send_dim_step(light_data)
                 return
         self._stop_dim_by_one()
+
+    def _send_dim_step(self, light_data: dict) -> None:
+        """ One step of a dim. While an effect runs only the brightness is sent: the effect would start again
+        with every step. *light_data* is the whole look, and is stored as the last command. A light that is
+        not on, or that has a command that is not sent yet, gets all of it. """
+
+        self._dim_brightness_only = (
+            light_data.get('effect') not in _NO_EFFECT and self.is_on is True
+            and not any(self.ADapi.timer_running(handler) for handler in self.pending_command_handlers)
+        )
+        try:
+            self.turn_on_lights(light_data = light_data)
+        finally:
+            self._dim_brightness_only = False
+
+    def _dim_part(self, light_data: dict) -> dict:
+        """ What turn_on_lights sends of *light_data*: all of it, or the brightness of a dim step. """
+
+        if not self._dim_brightness_only:
+            return light_data
+        return {key: value for key, value in light_data.items() if key in ('brightness', 'transition')}
 
     def _stop_dim_by_one(self) -> None:
 
@@ -3574,9 +3596,10 @@ class Light:
             self._remember_own_command(light_data)
             self.transition_time = light_data.get('transition', 0)
 
+            send_data = self._dim_part(self.current_light_data)
             if self.random_turn_on_delay == 0:
                 for light in self.lights:
-                    self._send(light, self.current_light_data)
+                    self._send(light, send_data)
             else:
                 for light in self.lights:
                     self.pending_command_handlers.append(self.ADapi.run_in(
@@ -3585,7 +3608,7 @@ class Light:
                         random_start=0,
                         random_end=self.random_turn_on_delay,
                         light=light,
-                        light_data=self.current_light_data,
+                        light_data=send_data,
                     ))
             if self.verify_if_executed:
                 cancel_timer_handler(ADapi = self.ADapi, handler = self.check_if_on_executed_handler)
@@ -3952,7 +3975,7 @@ class MQTTLight(Light):
             self.transition_time = light_data.get('transition', 0)
 
             for light in self.lights:
-                payload = copy.deepcopy(light_data)
+                payload = copy.deepcopy(self._dim_part(light_data))
                 if _is_zwave_topic(light):
                     if self.is_on is not True:
                         payload.update(

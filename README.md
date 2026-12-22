@@ -367,6 +367,10 @@ Nothing has to change in your YAML. What you will notice:
 ```
 - `light_data` with only colour keys (`color_temp`, `color`, `xy_color` ...) or only `effect` turns the light on and leaves the brightness as it is.
 - Z-Wave dimmers (MQTT topics with `switch_multilevel`) take `value` 0-99. A higher `value` is sent as 99.
+
+> [!TIP]
+> The Hue effect `sunset` starts from the brightness the light gets or already has, and dims down from it. You are free to set a `brightness` together with it.
+
 Lightwand can be used together with the [Adaptive Lighting custom component for Home Assistant](https://github.com/basnijholt/adaptive-lighting) to automatically adjust the minimum and maximum brightness in modes, in addition to turning lights on and off. However, Lightwand does not know what brightness level Adaptive Lighting will set, so when combined with motion the light may dim instead of brighten when motion is detected.
 
 - To use **Adaptive Lighting** in automations, motionlights, or modes, define `state: adaptive`. [Check out the wiki for Adaptive Lighting setup](https://github.com/Pythm/ad-Lightwand/wiki/Combining-Lightwand-with-Adaptive-Lighting-Custom-Component).
@@ -911,7 +915,7 @@ Light modes are defined under `light_modes` as an array. They can include:
 There are several options to fine-tune how lights behave:  
 
 #### **Dimming with `dimrate`**  
-Use `dimrate` in automations to control how quickly brightness changes (e.g., `dimrate: 2` = 1 brightness unit per 2 minutes). The light will **dim from the last timed brightness** until the target brightness is met.
+Use `dimrate` in automations to control how quickly brightness changes (e.g., `dimrate: 2` = 1 brightness unit per 2 minutes). The light will **dim from the last timed brightness** until the target brightness is met. When the entry has an `effect`, each step sends only the brightness (and the `transition`, if you set one), so the effect keeps running. A light that is not on gets the whole `light_data`.
 
 #### **Adjust Brightness with `offset`**  
 Use `offset` to dynamically increase or decrease brightness for dimmable lights when `motionlights` or `light_modes` are active. The offset is applied to the brightness defined in automations `light_data`.  
