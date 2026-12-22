@@ -26,6 +26,7 @@ from ast_evaluator import safe_eval_logged
 MOTION = ('on', 'open')
 NOT_A_STATE = ('unavailable', 'unknown', None)
 PRESENCE_DELAY = 600                    # seconds the 'presence' mode is held when 'delay' is not given
+_START_WAIT = 3                         # seconds to wait for the device lists of Zigbee2MQTT at start-up
 # Media player states: paused / idle hold the media mode for 'paused_delay', the off states for 'delay'.
 # Every other state (on, playing, buffering ...) is on. A missing entity (None) is off.
 MEDIA_ON, MEDIA_PAUSED, MEDIA_OFF = 0, 1, 2
@@ -314,9 +315,12 @@ class Room(Hass):
                 level = 'WARNING'
             )
 
-        # Sets lights at startup
+        # Sets lights at startup. A room with Zigbee2MQTT lights on the circadian curve waits for the lists that
+        # tell what its lights can do: they come after initialize has started, and the first commands would
+        # miss brightness or colour
         self._set_sleep_switches()
-        self.check_mediaplayers_off()
+        if not self._bridges:
+            self.check_mediaplayers_off()
 
         """ This listens to events fired as MODE_CHANGE with data beeing mode = 'yourmode'
             self.fire_event('MODE_CHANGE', mode = 'normal')
@@ -326,12 +330,24 @@ class Room(Hass):
             namespace = self.HASS_namespace
         )
 
-        # Initialize sensors with correct state:
+        if self._bridges:
+            self.run_in(self._start_after_wait, _START_WAIT, motion_sensors = motion_sensors)
+        else:
+            self._start_motion(motion_sensors)
+
+    def _start_after_wait(self, **kwargs) -> None:
+        """ The start-up commands of a room that waited for the lists of Zigbee2MQTT. """
+
+        self.check_mediaplayers_off()
+        self._start_motion(kwargs['motion_sensors'])
+
+    def _start_motion(self, motion_sensors: list) -> None:
+        """ Initialize sensors with correct state. """
+
         for sensor in motion_sensors:
             if self.get_state(sensor.sensor, namespace = self.HASS_namespace) in MOTION:
                 motion_data:dict = {'occupancy': True}
                 self._process_sensor(sensor, motion_data)
-
 
     def _build_light_from_yaml(self, raw: dict, room: RoomOptions, mqtt_plugin = None,
                                toggle: bool = False, ikea: bool = False):

@@ -293,7 +293,7 @@ One `state` per entry. Without one, the mode decides (`turn_on` in `automagical`
 - Brightness on the curve is 1-254. `brightness_pct`, `effect`, `gradient` and similar are sent as written, with a WARNING.
 - `dimrate` is not used with `state: circadian`.
 - An earlier `orLater` can push a `state: circadian` entry out of order. It is then left out that day with a WARNING. Use `fixed: true`.
-- After a restart nothing is evaluated until the next event. Send `reset` to set the lights at once.
+- After a restart nothing is evaluated until the next event, except a media player that is on and motion. A room with Zigbee2MQTT lights on the curve waits 3 seconds for Zigbee2MQTT's lists before it acts on those two. Send `reset` to set the lights at once.
 
 ## Manual control
 
