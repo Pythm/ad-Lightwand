@@ -352,6 +352,7 @@ Nothing has to change in your YAML. What you will notice:
 - Bug fix: a light under Adaptive Lighting goes back to Adaptive Lighting when motion ends in a night mode. A light that was off goes off.  
 - Bug fixes for `remember` on Hue gradient strips (Zigbee2MQTT): a stored gradient came back the wrong way round, and was then lost when the strip reported its first colour. Only the gradient is stored now, and it is sent in the order that gives the look you set. Looks stored by an earlier version are cleaned up when they are read. The look lock of `take_manual_control` has the same fix.  
 - Bug fix for `remember`: what the light shows after a command from Lightwand itself is no longer stored as a change by hand, and neither is a look from another mode or from `custom`. After a change in `custom` the stored look is sent again. See Setting `state`.  
+- Bug fix: a restart of AppDaemon or Home Assistant during motion, the motion `delay` or the `presence` mode no longer leaves the lights in motionlights / `presence` until the next event. The `delay` starts again after the restart, and then the room's own mode applies. See Persistent Storage.  
 
 ## 📈 Configuring Light Behavior
 
@@ -1246,7 +1247,8 @@ In a room with `roomtype: bedroom` a light that Lightwand has on and that you tu
 
 ### 🔄 Persistent Storage  
 Each lightwand app will write the current light mode on termination to a json file and read it on initialization. The same file keeps the light data stored by `remember` and when `set_once` / `remember` last sent their full `light_data`. Under `circadian` it keeps the start of the day of each light on the circadian curve. That start is only used after a restart on the same day. After a restart a curve light waits for the next event; send `reset` to set it at once. Default location for json files is `<AppDaemon config dir>/persistent/lightwand/`. You can overrule this by defining `json_path`. At start-up the stored mode wins over the presence trackers.  
-The file is deliberately only written on termination (restart, reload or stop) and not on every mode change, so a Raspberry Pi with an SD card is not worn out. After a power cut or a killed container the room starts with the mode from the last clean stop. A missing, empty or broken file, or a stored mode that no longer exists, is ignored with a log message and the room starts in `automagical`.
+The file also keeps which motion sensors and presence trackers were active, or in their `delay`, when the app stopped. After the restart their whole `delay` runs again and then the room's own mode applies, unless the sensor detects motion again. After a power cut this is not known: the lights then wait for the next event.  
+The file is deliberately only written on termination (restart, reload or stop), and once after a start during motion or presence, and not on every mode change, so a Raspberry Pi with an SD card is not worn out. After a power cut or a killed container the room starts with the mode from the last clean stop. A missing, empty or broken file, or a stored mode that no longer exists, is ignored with a log message and the room starts in `automagical`.
 
 ### 🧱 Namespaces  
 Define MQTT/HASS namespaces if not using defaults:  

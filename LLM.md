@@ -219,6 +219,7 @@ An unknown key in a light entry, in a mode without an `automations` list or in a
 - Motion never makes a light darker (unless `dim_while_motion`). In a mode, motion uses the mode's own `motionlights` if it has them; otherwise the light's `motionlights`, but the mode's look stays when it is brighter. A mode with `state: manual` or `pass`, or with `noMotion: true`, ignores motion.
 - A mode with only `motionlights` keeps the light off without motion. `state: turn_off` in `automations` together with `motionlights` means off when there is no motion (by design).
 - `motionlights` with `offset` does nothing in a mode without `automations`.
+- Restart of AppDaemon or Home Assistant during motion, its `delay` or `presence`: the whole `delay` runs again after the start, then the room's mode applies. Not after a power cut (the lights wait for the next event).
 
 ### Presence
 - A tracker coming home: the room goes from `automagical` / `away` to `automagical`. If a light defines the mode `presence` and the tracker's constraints pass, `presence` is applied and held for that tracker's `delay` seconds (default 600), like motion. Motion and bed sensors keep `delay` 0.
@@ -293,7 +294,7 @@ One `state` per entry. Without one, the mode decides (`turn_on` in `automagical`
 - Brightness on the curve is 1-254. `brightness_pct`, `effect`, `gradient` and similar are sent as written, with a WARNING.
 - `dimrate` is not used with `state: circadian`.
 - An earlier `orLater` can push a `state: circadian` entry out of order. It is then left out that day with a WARNING. Use `fixed: true`.
-- After a restart nothing is evaluated until the next event, except a media player that is on and motion. A room with Zigbee2MQTT lights on the curve waits 3 seconds for Zigbee2MQTT's lists before it acts on those two. Send `reset` to set the lights at once.
+- After a restart nothing is evaluated until the next event, except a media player that is on, motion, and motion / presence from before the restart (its `delay` runs again, then the room's mode applies). A room with Zigbee2MQTT lights on the curve waits 3 seconds for Zigbee2MQTT's lists before it acts on those two. Send `reset` to set the lights at once.
 
 ## Manual control
 
@@ -325,7 +326,7 @@ Do not "fix" these in the config or the code:
 - Motion never dims a light that is brighter (unless `dim_while_motion`).
 - A motion sensor going `unavailable` counts as no motion.
 - Only the first light of a `lights` list is watched for changes by hand.
-- The JSON file (mode, `remember` looks, start of the curve day) is only written when the app stops (spares SD cards). After a power cut the last clean stop counts; a broken file starts the room in `automagical`.
+- The JSON file (mode, active motion / presence, `remember` looks, start of the curve day) is only written when the app stops, and once after a start during motion or presence (spares SD cards). After a power cut the last clean stop counts; a broken file starts the room in `automagical`.
 - The stored mode wins over the trackers at start-up. Coming home after leaving at night gives `automagical`. Everyone leaving ends a bed hold.
 - `take_manual_control` also locks against other apps and scenes.
 - A curve refresh never turns a light on or off, and skips a light locked by hand. `max_step` is never above 10, so a refresh is never taken as a change by hand.

@@ -47,6 +47,8 @@ class Room(Hass):
         self._bridges:list = []             # what Zigbee2MQTT tells about its lights, one per base topic
         self._bridge_warned: Set[str] = set()   # the lists of Zigbee2MQTT that could not be read
         self._media:list[MediaPlayer] = []  # the mediaplayers entries, in list order (first wins)
+        self.active_motion_sensors: Set[str] = set()
+        self._restored_motion:list[Sensor] = [] # sensors with motion / presence, or in their delay, when the app stopped
 
         self.mqtt = self.get_plugin_api('MQTT')
         # Namespaces for HASS and MQTT
@@ -138,8 +140,6 @@ class Room(Hass):
         # Adaptive Lighting
         adaptive_switch:str = self.args.get('adaptive_switch', None)
         adaptive_sleep_mode:str = self.args.get('adaptive_sleep_mode', None)
-
-        self.active_motion_sensors: Set[str] = set()
 
         # Presence detection. The 'presence' mode is held for 'delay' seconds after a tracker comes home
         # (default PRESENCE_DELAY; motion and bed sensors default to 0)
@@ -264,7 +264,7 @@ class Room(Hass):
             self.run_in(self.setup_selector_input, 30, selector_input_exclude_modes = selector_input_exclude_modes)
 
         # Persistent storage for storing mode and lux data.
-        # Written only here (new file) and in terminate() to spare SD cards.
+        # Written only here (new file), in terminate() and once after a start that restored motion, to spare SD cards.
         legacy_storage = None
         if 'json_path' in self.args:
             json_dir = str(self.args['json_path'])
@@ -287,6 +287,7 @@ class Room(Hass):
             self._write_json()
         else:
             self._restore_from_json(lightwand_data)
+            self._restore_motion(lightwand_data.get('motion'), [*motion_sensors, *MQTT_motion_sensors, *self.trackers])
             if storage != self.json_storage:
                 self._write_json()
 
@@ -348,6 +349,41 @@ class Room(Hass):
             if self.get_state(sensor.sensor, namespace = self.HASS_namespace) in MOTION:
                 motion_data:dict = {'occupancy': True}
                 self._process_sensor(sensor, motion_data)
+
+        # Motion / presence from before the restart that is not there now: the whole delay runs again and ends it
+        # as always. Not for a sensor that has reported since the start
+        if not self._restored_motion:
+            return
+        detected = {sensor.sensor for sensor in self._restored_motion if sensor.last_state is True}
+        for sensor in self._restored_motion:
+            if (
+                sensor.sensor in self.active_motion_sensors
+                and sensor.sensor not in detected
+                and sensor.handler is None
+            ):
+                sensor.handler = self.run_in(self.MotionEnd, sensor.delay, sensor = sensor)
+        self._restored_motion = []
+        # Used once: after a power cut the file must not bring back motion from an earlier stop
+        self._write_json(with_motion = False)
+
+    def _restore_motion(self, stored, sensors: list) -> None:
+        """ Motion / presence that was active, or in its delay, when the app stopped is active again, so the lights
+        it has set find their way back to the mode of the room. _start_motion starts the delay.
+        *stored*: the names from the room's JSON, *sensors*: all motion sensors and trackers of the room. """
+
+        if not isinstance(stored, list):
+            return
+        self._restored_motion = [sensor for sensor in sensors if sensor.sensor in stored]
+        self.active_motion_sensors.update(sensor.sensor for sensor in self._restored_motion)
+
+        # Presence alone does not count as motion for a light
+        if all(sensor in self.trackers for sensor in self._restored_motion):
+            return
+        is_night_mode = self.LIGHT_MODE.startswith(translations.night)
+        for light in self.roomlight:
+            if self._motion_applies(light, is_night_mode):
+                light.motion = True
+                light._schedule_active_list()
 
     def _build_light_from_yaml(self, raw: dict, room: RoomOptions, mqtt_plugin = None,
                                toggle: bool = False, ikea: bool = False):
@@ -518,7 +554,7 @@ class Room(Hass):
             except (TypeError, ValueError):
                 pass
 
-    def _write_json(self) -> None:
+    def _write_json(self, with_motion: bool = True) -> None:
         if getattr(self, 'json_storage', None) is None:
             return
         weather = getattr(self, 'weather', None)
@@ -526,6 +562,10 @@ class Room(Hass):
             'mode' : getattr(self, 'LIGHT_MODE', translations.automagical),
             'lux' : weather.out_lux if weather is not None else None
         }
+        # Motion / presence that is active or in its delay
+        motion = sorted(getattr(self, 'active_motion_sensors', ()))
+        if motion and with_motion:
+            lightwand_data['motion'] = motion
         # States 'set_once' / 'remember': last full send and the light_data stored from the lights
         remember: dict = {}
         for light in getattr(self, 'roomlight', []):
