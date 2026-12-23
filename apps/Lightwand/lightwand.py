@@ -3,13 +3,13 @@
     @Pythm / https://github.com/Pythm
 """
 
-__version__ = "2.5.0"
+__version__ = "2.6.0"
 
 from appdaemon.plugins.hass.hassapi import Hass
 from dataclasses import replace
 import json
 import os
-from typing import Set
+from typing import Optional, Set
 
 from translations_lightmodes import translations
 from weather_data import OutdoorWeather
@@ -17,12 +17,21 @@ from weather_data import OutdoorWeather
 from lightwand_utils import _parse_mode_and_room, cancel_timer_handler, cancel_listen_handler
 from lightwand_builder import _convert_dict_to_light_spec
 from lightwand_factory import make_light
-from lightwand_config import RoomOptions, Sensor
+from lightwand_config import MediaPlayer, RoomOptions, Sensor
+import lightwand_bridge
+import lightwand_curve
 
 from ast_evaluator import safe_eval_logged
 
 MOTION = ('on', 'open')
 NOT_A_STATE = ('unavailable', 'unknown', None)
+PRESENCE_DELAY = 600                    # seconds the 'presence' mode is held when 'delay' is not given
+_START_WAIT = 3                         # seconds to wait for the device lists of Zigbee2MQTT at start-up
+# Media player states: paused / idle hold the media mode for 'paused_delay', the off states for 'delay'.
+# Every other state (on, playing, buffering ...) is on. A missing entity (None) is off.
+MEDIA_ON, MEDIA_PAUSED, MEDIA_OFF = 0, 1, 2
+MEDIA_GROUP = {'paused': MEDIA_PAUSED, 'idle': MEDIA_PAUSED,
+               'off': MEDIA_OFF, 'standby': MEDIA_OFF, 'unavailable': MEDIA_OFF, 'unknown': MEDIA_OFF, None: MEDIA_OFF}
 _legacy_language_warned:bool = False
 
 class Room(Hass):
@@ -34,6 +43,12 @@ class Room(Hass):
         self._selector_echo:list = []
         self.weather = None
         self.json_storage = None
+        self._curve_lights:list = []        # the lights that use the circadian curve
+        self._bridges:list = []             # what Zigbee2MQTT tells about its lights, one per base topic
+        self._bridge_warned: Set[str] = set()   # the lists of Zigbee2MQTT that could not be read
+        self._media:list[MediaPlayer] = []  # the mediaplayers entries, in list order (first wins)
+        self.active_motion_sensors: Set[str] = set()
+        self._restored_motion:list[Sensor] = [] # sensors with motion / presence, or in their delay, when the app stopped
 
         self.mqtt = self.get_plugin_api('MQTT')
         # Namespaces for HASS and MQTT
@@ -126,10 +141,11 @@ class Room(Hass):
         adaptive_switch:str = self.args.get('adaptive_switch', None)
         adaptive_sleep_mode:str = self.args.get('adaptive_sleep_mode', None)
 
-        self.active_motion_sensors: Set[str] = set()
-
-        # Presence detection
-        self.trackers = [Sensor.from_yaml(item) for item in self.args.get('presence', [])]
+        # Presence detection. The 'presence' mode is held for 'delay' seconds after a tracker comes home
+        # (default PRESENCE_DELAY; motion and bed sensors default to 0)
+        self.trackers = [
+            Sensor.from_yaml({'delay': PRESENCE_DELAY, **item}) for item in self.args.get('presence', [])
+        ]
         ishome = not self.trackers
         for tracker in self.trackers:
             self.listen_state(self.presence_change, tracker.sensor,
@@ -179,6 +195,15 @@ class Room(Hass):
         self.listen_sensors = self.args.get('listen_sensors', [])
         self.mediaplayers:list = self.args.get('mediaplayers', [])
 
+        # Circadian curve: the 'circadian' block of the room. A key without a value is a block with the
+        # defaults; without the key (or with false) the room has no block.
+        circadian = None
+        if self.args.get('circadian', False) is not False:
+            circadian = self.args['circadian'] if isinstance(self.args['circadian'], dict) else {}
+            _, problems = lightwand_curve.resolve_settings(self.args['circadian'])
+            for _, text in problems:
+                self.log(f"{self.name}: {text}", level = 'WARNING')
+
         # (YAML key, light class options). The order is the order the lights are built in.
         light_lists = (
             ('MQTTLights', {'mqtt_plugin': self.mqtt}),
@@ -197,7 +222,11 @@ class Room(Hass):
             random_turn_on_delay = random_turn_on_delay,
             adaptive_switch = adaptive_switch,
             adaptive_sleep_mode = adaptive_sleep_mode,
+            # Bedroom: a light Lightwand has on that is turned off by hand stays off until a new mode
+            hold_off_by_hand = self.roomtype == 'bedroom',
+            circadian = circadian,
         )
+        sleep_switches: list = [adaptive_sleep_mode]
         for key, kind in light_lists:
             for raw in self.args.get(key, []):
                 light = self._build_light_from_yaml(
@@ -209,6 +238,12 @@ class Room(Hass):
                 )
                 if light is not None:
                     self.roomlight.append(light)
+                    sleep_switches.append(raw.get('adaptive_sleep_mode'))
+        # Every sleep switch of the room once, also when more lights name the same one
+        self._sleep_switches: list = list(dict.fromkeys(switch for switch in sleep_switches if switch))
+        self._sleep_switches_on: Optional[bool] = None      # what they were last set to
+        self._curve_lights = [light for light in self.roomlight if light._curve is not None]
+        self._listen_to_bridges(MQTT_namespace)
 
         # Makes a list of all valid modes for room
         for light in self.roomlight:
@@ -229,7 +264,7 @@ class Room(Hass):
             self.run_in(self.setup_selector_input, 30, selector_input_exclude_modes = selector_input_exclude_modes)
 
         # Persistent storage for storing mode and lux data.
-        # Written only here (new file) and in terminate() to spare SD cards.
+        # Written only here (new file), in terminate() and once after a start that restored motion, to spare SD cards.
         legacy_storage = None
         if 'json_path' in self.args:
             json_dir = str(self.args['json_path'])
@@ -252,6 +287,7 @@ class Room(Hass):
             self._write_json()
         else:
             self._restore_from_json(lightwand_data)
+            self._restore_motion(lightwand_data.get('motion'), [*motion_sensors, *MQTT_motion_sensors, *self.trackers])
             if storage != self.json_storage:
                 self._write_json()
 
@@ -261,21 +297,14 @@ class Room(Hass):
                 namespace = self.HASS_namespace
             )
 
-        # Media players for setting mediaplayer mode
+        # Media players for setting mediaplayer mode. A window is not kept over a restart.
         for mediaplayer in self.mediaplayers:
-            delay = mediaplayer.get('delay', 0)
-            self.listen_state(self.media_on, mediaplayer['mediaplayer'],
-                new = 'on',
-                old = 'off',
+            player = MediaPlayer.from_yaml(mediaplayer)
+            player.group = MEDIA_GROUP.get(self.get_state(player.entity, namespace = self.HASS_namespace), MEDIA_ON)
+            self._media.append(player)
+            self.listen_state(self._media_change, player.entity,
                 namespace = self.HASS_namespace,
-                mode = mediaplayer['mode']
-            )
-            self.listen_state(self.media_off, mediaplayer['mediaplayer'],
-                new = 'off',
-                old = 'on',
-                duration = delay,
-                namespace = self.HASS_namespace,
-                mode = mediaplayer['mode']
+                player = player
             )
 
         # Verifies your room names
@@ -287,8 +316,12 @@ class Room(Hass):
                 level = 'WARNING'
             )
 
-        # Sets lights at startup
-        self.check_mediaplayers_off()
+        # Sets lights at startup. A room with Zigbee2MQTT lights on the circadian curve waits for the lists that
+        # tell what its lights can do: they come after initialize has started, and the first commands would
+        # miss brightness or colour
+        self._set_sleep_switches()
+        if not self._bridges:
+            self.check_mediaplayers_off()
 
         """ This listens to events fired as MODE_CHANGE with data beeing mode = 'yourmode'
             self.fire_event('MODE_CHANGE', mode = 'normal')
@@ -298,12 +331,59 @@ class Room(Hass):
             namespace = self.HASS_namespace
         )
 
-        # Initialize sensors with correct state:
+        if self._bridges:
+            self.run_in(self._start_after_wait, _START_WAIT, motion_sensors = motion_sensors)
+        else:
+            self._start_motion(motion_sensors)
+
+    def _start_after_wait(self, **kwargs) -> None:
+        """ The start-up commands of a room that waited for the lists of Zigbee2MQTT. """
+
+        self.check_mediaplayers_off()
+        self._start_motion(kwargs['motion_sensors'])
+
+    def _start_motion(self, motion_sensors: list) -> None:
+        """ Initialize sensors with correct state. """
+
         for sensor in motion_sensors:
             if self.get_state(sensor.sensor, namespace = self.HASS_namespace) in MOTION:
                 motion_data:dict = {'occupancy': True}
                 self._process_sensor(sensor, motion_data)
 
+        # Motion / presence from before the restart that is not there now: the whole delay runs again and ends it
+        # as always. Not for a sensor that has reported since the start
+        if not self._restored_motion:
+            return
+        detected = {sensor.sensor for sensor in self._restored_motion if sensor.last_state is True}
+        for sensor in self._restored_motion:
+            if (
+                sensor.sensor in self.active_motion_sensors
+                and sensor.sensor not in detected
+                and sensor.handler is None
+            ):
+                sensor.handler = self.run_in(self.MotionEnd, sensor.delay, sensor = sensor)
+        self._restored_motion = []
+        # Used once: after a power cut the file must not bring back motion from an earlier stop
+        self._write_json(with_motion = False)
+
+    def _restore_motion(self, stored, sensors: list) -> None:
+        """ Motion / presence that was active, or in its delay, when the app stopped is active again, so the lights
+        it has set find their way back to the mode of the room. _start_motion starts the delay.
+        *stored*: the names from the room's JSON, *sensors*: all motion sensors and trackers of the room. """
+
+        if not isinstance(stored, list):
+            return
+        self._restored_motion = [sensor for sensor in sensors if sensor.sensor in stored]
+        self.active_motion_sensors.update(sensor.sensor for sensor in self._restored_motion)
+
+        # Presence alone does not count as motion for a light
+        if all(sensor in self.trackers for sensor in self._restored_motion):
+            return
+        is_night_mode = self.LIGHT_MODE.startswith(translations.night)
+        for light in self.roomlight:
+            if self._motion_applies(light, is_night_mode):
+                light.motion = True
+                light._schedule_active_list()
 
     def _build_light_from_yaml(self, raw: dict, room: RoomOptions, mqtt_plugin = None,
                                toggle: bool = False, ikea: bool = False):
@@ -324,12 +404,59 @@ class Room(Hass):
             spec.prewait_toggle = raw.get('prewait_toggle', 0)
             # Toggle lights have no brightness to check
             room = replace(room, take_manual_control = False, verify_if_executed = False)
+            room = replace(room, hold_off_by_hand = False)
         return make_light(api = self,
                           spec = spec,
                           room = room,
                           weather = self.weather,
                           mqtt_plugin = mqtt_plugin,
                           ikea = ikea)
+
+    def _listen_to_bridges(self, MQTT_namespace: str) -> None:
+        """ Circadian curve: listens to the retained device and group lists of Zigbee2MQTT, which tell what
+        its lights can do. Once per list for the whole room, and nothing without such lights. """
+
+        topics = [topic for light in self._curve_lights if (topic := light._curve_bridge_topic()) is not None]
+        for base in dict.fromkeys(base for topic in topics for base in lightwand_bridge.bases(topic)):
+            bridge = lightwand_bridge.Bridge(base)
+            self._bridges.append(bridge)
+            for kind in (lightwand_bridge.DEVICES, lightwand_bridge.GROUPS):
+                list_topic = f"{base}/{kind}"
+                self.mqtt.listen_event(self._bridge_event, 'MQTT_MESSAGE',
+                    topic = list_topic,
+                    namespace = MQTT_namespace,
+                    bridge = bridge,
+                    kind = kind
+                )
+                # The broker sends the retained list to a new subscription only, and AppDaemon does not
+                # subscribe again to a topic it has: without the unsubscribe only the first room would get
+                # the list, and none after a reload. The listener comes first, so the answer is not missed.
+                try:
+                    self.mqtt.mqtt_unsubscribe(list_topic, namespace = MQTT_namespace)
+                except Exception:
+                    pass    # at worst the lights are learned from their reports
+                self.mqtt.mqtt_subscribe(list_topic, namespace = MQTT_namespace)
+
+    def _bridge_event(self, event_name, data, **kwargs) -> None:
+        """ A device or group list of Zigbee2MQTT: at start-up (retained) and when Zigbee2MQTT changes it.
+        It is read once here; every light on the curve then gets what it can do. """
+
+        bridge: lightwand_bridge.Bridge = kwargs['bridge']
+        list_topic = f"{bridge.base}/{kwargs['kind']}"
+        try:
+            if not bridge.update(kwargs['kind'], data['payload']):
+                return
+        except Exception as e:
+            if list_topic not in self._bridge_warned:
+                self._bridge_warned.add(list_topic)
+                self.log(f"Not able to read {list_topic}: {e}. What the lights can do is kept as it was.", level = 'WARNING')
+            return
+        self._bridge_warned.discard(list_topic)
+        for light in self._curve_lights:
+            topic = light._curve_bridge_topic()
+            if topic is not None:
+                answers = (bridge.abilities(topic) for bridge in self._bridges)
+                light._curve_set_abilities(next((answer for answer in answers if answer is not None), None))
 
     def _parse_bed_sensors(self):
         raw = self.args.get('bed_sensors', [])
@@ -414,6 +541,12 @@ class Room(Hass):
             for light in self.roomlight:
                 light._once_import(remember.get(light.lights[0]))
 
+        # Circadian curve: the start of the day of each light (only used when it is from today)
+        circadian = lightwand_data.get('circadian')
+        if isinstance(circadian, dict):
+            for light in self._curve_lights:
+                light._curve_import(circadian.get(light.lights[0]))
+
         # Stored lux is only a fallback until an own lux sensor has reported
         if 'lux' in lightwand_data and not self.weather._own_lux_reporting():
             try:
@@ -421,7 +554,7 @@ class Room(Hass):
             except (TypeError, ValueError):
                 pass
 
-    def _write_json(self) -> None:
+    def _write_json(self, with_motion: bool = True) -> None:
         if getattr(self, 'json_storage', None) is None:
             return
         weather = getattr(self, 'weather', None)
@@ -429,6 +562,10 @@ class Room(Hass):
             'mode' : getattr(self, 'LIGHT_MODE', translations.automagical),
             'lux' : weather.out_lux if weather is not None else None
         }
+        # Motion / presence that is active or in its delay
+        motion = sorted(getattr(self, 'active_motion_sensors', ()))
+        if motion and with_motion:
+            lightwand_data['motion'] = motion
         # States 'set_once' / 'remember': last full send and the light_data stored from the lights
         remember: dict = {}
         for light in getattr(self, 'roomlight', []):
@@ -440,6 +577,17 @@ class Room(Hass):
                 remember[light.lights[0]] = data
         if remember:
             lightwand_data['remember'] = remember
+        # Circadian curve: the start of the day of each light
+        circadian: dict = {}
+        for light in getattr(self, '_curve_lights', []):
+            try:
+                data = light._curve_export()
+            except Exception:
+                data = None
+            if data:
+                circadian[light.lights[0]] = data
+        if circadian:
+            lightwand_data['circadian'] = circadian
         tmp_storage = f"{self.json_storage}.tmp"
         try:
             os.makedirs(os.path.dirname(self.json_storage) or '.', exist_ok = True)
@@ -535,7 +683,9 @@ class Room(Hass):
         cancel_timer_handler(ADapi = self, handler = self.mode_delay_handler)
         self.mode_delay_handler = None
 
+        old_mode = self.LIGHT_MODE
         self.LIGHT_MODE = modename
+        self._curve_day_start(old_mode, modename)
 
         delay = self._delay_map.get(modename, 0)
         if delay > 0:
@@ -548,6 +698,19 @@ class Room(Hass):
             self.LIGHT_MODE = translations.automagical
 
         self._set_selector_input()
+
+    def _curve_day_start(self, old_mode: str, new_mode: str) -> None:
+        """ Circadian curve: the room leaves a night mode for any mode except another night mode, off or
+        away. That starts the day of the lights on the curve. Called where the room mode is set, before
+        the lights are told about the new mode. """
+
+        if not self._curve_lights or not old_mode.startswith(translations.night):
+            return
+        if new_mode.startswith(translations.night) or new_mode in (translations.off, translations.away):
+            return
+        now = self.datetime().replace(tzinfo = None)
+        for light in self._curve_lights:
+            light._curve_start_event(now)
 
     def _set_selector_input(self) -> None:
         # Options are empty until setup_selector_input has run
@@ -588,7 +751,9 @@ class Room(Hass):
             return
 
         self._cancel_bed_wait()
+        old_mode = self.LIGHT_MODE
         self.LIGHT_MODE = modename
+        self._curve_day_start(old_mode, modename)
         self.reactToChange()
 
         if modename == translations.reset:
@@ -702,7 +867,9 @@ class Room(Hass):
         modename = self.getOutOfBedMode or translations.automagical
         self._cancel_bed_wait()
 
+        old_mode = self.LIGHT_MODE
         self.LIGHT_MODE = modename
+        self._curve_day_start(old_mode, modename)
         self.reactToChange()
 
         if self.LIGHT_MODE == translations.reset:
@@ -769,7 +936,7 @@ class Room(Hass):
                 cancel_timer_handler(ADapi = self, handler = tracker.handler)
                 tracker.handler = None
                 for light in self.roomlight:
-                    light.setLightMode(lightmode = 'presence')
+                    light._set_overlay_mode('presence')
                 tracker_delay:int = getattr(tracker, 'delay', 300)
                 tracker.handler = self.run_in(self.MotionEnd, tracker_delay, sensor = tracker)
                 return
@@ -827,6 +994,7 @@ class Room(Hass):
         """ This function is called when a sensor has new values and based upon mode and if motion is detected,
             it will either call 'setMotion' or 'setLightMode' to adjust lights based on the updated sensors. """
 
+        self._set_sleep_switches()
         if not self.check_mediaplayers_off():
             return
 
@@ -841,6 +1009,20 @@ class Room(Hass):
                 light.setMotion(lightmode=self.LIGHT_MODE)
             else:
                 light.setLightMode(lightmode = self.LIGHT_MODE)
+
+    def _set_sleep_switches(self) -> None:
+        """ Adaptive Lighting: the sleep switches of the room are on in a night mode and off in any other mode.
+        Called at start and before the lights are told about a new mode. Sends only when that changes. """
+
+        night = self.LIGHT_MODE.startswith(translations.night)
+        if night == self._sleep_switches_on:
+            return
+        self._sleep_switches_on = night
+        for switch in self._sleep_switches:
+            if night:
+                self.turn_on(switch, namespace = self.HASS_namespace)
+            else:
+                self.turn_off(switch, namespace = self.HASS_namespace)
 
     def _decide_to_activate_motion(self,
                                    light,
@@ -868,6 +1050,54 @@ class Room(Hass):
         return bool(light.motionlight)
 
         # Media Player / sensors
+    def _media_change(self, entity, attribute, old, new, **kwargs) -> None:
+        """ A media player changed state. Only a move between the groups on / paused / off does anything.
+            On -> paused starts the paused window (paused_delay), on -> off the off window (delay), paused -> off
+            replaces a paused window with the off window. Off -> paused keeps a running window. While a window
+            runs the room keeps the media mode; back on inside it cancels the window. """
+
+        player: MediaPlayer = kwargs['player']
+        group = MEDIA_GROUP.get(new, MEDIA_ON)
+        if group == player.group:
+            return
+        was = player.group
+        player.group = group
+
+        if group == MEDIA_ON:
+            if player.handler is not None:
+                cancel_timer_handler(ADapi = self, handler = player.handler)
+                player.handler = None
+            player.paused_window = False
+            self.media_on(entity, attribute, old, new, {})
+            return
+
+        if was == MEDIA_ON:
+            window = player.paused_delay if group == MEDIA_PAUSED else player.delay
+        elif group == MEDIA_OFF and player.paused_window:
+            window = player.delay
+            cancel_timer_handler(ADapi = self, handler = player.handler)
+            player.handler = None
+            player.paused_window = False
+        else:
+            # Off -> paused keeps a running window. Without a window the player was not in media
+            return
+
+        if window > 0:
+            player.paused_window = group == MEDIA_PAUSED
+            player.handler = self.run_in(self._media_window_end, window, player = player)
+        else:
+            self.media_off(entity, attribute, old, new, {})
+
+    def _media_window_end(self, **kwargs) -> None:
+        """ The player has been paused / off for its window: the media mode ends. """
+
+        player: MediaPlayer = kwargs['player']
+        if player.group == MEDIA_ON:
+            return
+        player.handler = None
+        player.paused_window = False
+        self.media_off(player.entity, 'state', None, None, {})
+
     def media_on(self, entity, attribute, old, new, kwargs) -> None:
         if self.LIGHT_MODE == translations.morning:
             self.LIGHT_MODE = translations.automagical
@@ -882,17 +1112,27 @@ class Room(Hass):
             If not it updates lightmode to the first detected media player. """
 
         if self.LIGHT_MODE in (translations.automagical, translations.reset) or self.LIGHT_MODE.startswith(translations.night):
-            for mediaplayer in self.mediaplayers:
-                if self.get_state(mediaplayer['mediaplayer'], namespace = self.HASS_namespace) not in ('off', 'idle', 'paused', 'unavailable', 'unknown'):
+            for player in self._media:
+                # On, or paused / off inside its window
+                if player.group == MEDIA_ON or player.handler is not None:
+                    force_change = self.LIGHT_MODE == translations.reset
                     for light in self.roomlight:
                         if ((light.checkConditions(light.conditions) and light.checkLuxConstraints()) or
                             light.current_keep_on_Condition or
-                            light.is_manual(lightmode = mediaplayer['mode'])
+                            light.is_manual(lightmode = player.mode)
                         ):
-                            force_change = self.LIGHT_MODE == translations.reset
-                            light.setLightMode(lightmode = mediaplayer['mode'], force_change = force_change)
+                            # Turned off here for lux / conditions: that off stored no conditions, so the
+                            # light would dedupe against the old ones and stay off. Send the media mode again.
+                            force_light = force_change or light._media_turned_off
+                            light._media_turned_off = False
+                            light._set_overlay_mode(player.mode, force_change = force_light, reset = force_change)
                         else:
-                            light.turn_off_lights()
+                            if force_change:
+                                light._end_manual_override('reset', resend = True)
+                            if not light.manual_override:
+                                # A light in manual override is left as it is
+                                light.turn_off_lights()
+                                light._media_turned_off = True
 
                     return False
         return True
