@@ -912,10 +912,9 @@ class Light:
         stored = self._remembered.get(key)
         if stored is None:
             stored = self._look_to_send(self._once_yaml_light_data(key))    # as the light reports it
-        new_stored, changed = _remember_merge(stored, base['look'], look)
+        new_stored, _ = _remember_merge(stored, base['look'], look)
         if new_stored != stored:
             self._remembered[key] = new_stored
-            self.ADapi.log(f"Remember {self.lights[0]} {key}: changed {sorted(changed)}, stored {new_stored}") ###
 
     def _remember_state_changed(self, entity, attribute, old, new, kwargs) -> None:
         """ Home Assistant lights with a 'remember' entry or take_manual_control: every state / attribute change. """
@@ -3315,10 +3314,6 @@ class Light:
             if self._curve_explains(shown, self._curve_now() - timedelta(seconds = self.settle_time)):
                 explained = explained | {'colour'}
         by_hand = {key for key in changed if ('effect' if key == 'effect' else 'colour') not in explained}
-        if 'look_compare' not in self._warned_once:
-            # Once per light: what a look check looks like, to tune _LOOK_TOLERANCE from a live log
-            self._warned_once.add('look_compare')
-            self.ADapi.log(f"Look of {self.lights[0]} compared. Previous: {previous}. Now: {look}. Last command{' (sent since the previous look)' if commanded_since else ''}: {self.current_light_data}. Changed: {sorted(changed)}. By hand: {sorted(by_hand)}") ###
         if not by_hand or self.is_on is False or self._al_controls:
             return
         if self.manual_override and self._lock_kind != 'look':
@@ -3739,7 +3734,6 @@ class Light:
                 if 'brightness' in self.current_light_data:
                     diff = abs(self.brightness - self.current_light_data['brightness'])
                 if diff > 15 :
-                    self.ADapi.log(f"Need to execute turn on {self.lights[0]} with brightness {self.brightness}. Light Data: {self.current_light_data}") ###
                     sent_before = self.on_commands_sent
                     if self.motion:
                         self.setMotion()
@@ -3751,7 +3745,6 @@ class Light:
                 else:
                     self.verify_retries = 0
             elif self.is_on is not True:
-                self.ADapi.log(f"Need to execute turn on {self.lights[0]} without light_data.") ###
                 if self.motion:
                     self.setMotion()
                 else:
@@ -3771,7 +3764,6 @@ class Light:
             self.ADapi.log(f"{self.lights[0]} did not follow the command after {self.verify_retries} resends. Giving up until next command.", level = 'WARNING')
             return
         self.verify_retries += 1
-        self.ADapi.log(f"Resending command to {self.lights[0]} (try {self.verify_retries}/3): {self.current_light_data}") ###
         self.turn_on_lights(light_data = self.current_light_data, force = True)
 
 
