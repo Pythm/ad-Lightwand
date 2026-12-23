@@ -23,7 +23,7 @@ Ask these before you write a room. Never decide them from entity names or areas 
 5. **Home Assistant entity or Zigbee2MQTT topic for each light?** This decides the list and the keys in `light_data`.
 6. **Does anything else change these lights?** A wake-up light, Adaptive Lighting, scenes, another app. This matters for `take_manual_control`, `set_once` and `remember`.
 7. **Should a change by hand be kept?** That is `take_manual_control`. It is on by default in `roomtype: kitchen` and `livingroom`.
-8. **Circadian curve or fixed times?** The curve needs a night mode. For colour lights: white curve, own colour stops or the colour wheel? Which colours?
+8. **Circadian curve or fixed times?** The day of the curve starts when the room leaves `night` (built in, nothing to configure): what sends `night` in the evening and another mode in the morning? For colour lights: white curve, own colour stops or the colour wheel? Which colours?
 9. **Motion:** which sensors, how long the light stays on after motion (`delay`), and should motion work at night (`night_motion`)?
 10. **Presence:** whose trackers count for this room, and should the room go `away` when they all leave? Is there a welcome-home look (`presence` mode)?
 11. **Bed sensors** (bedrooms): which sensor, and should the room stay in night until the bed is empty?
@@ -276,7 +276,7 @@ One `state` per entry. Without one, the mode decides (`turn_on` in `automagical`
 
 ## Circadian lighting
 
-- **A night mode is required.** The day starts when the room leaves a night mode (for any mode except another night mode, `off` or `away`; `fire` counts). Without night mode the day starts at the end of `wake_window` (`'11:00:00'` by default). There is no `wake` key.
+- **The room must go to night and leave it again.** `night` is built in and turns the lights off, so the user does not have to define it. The day starts when the room leaves a night mode (for any mode except another night mode, `off` or `away`; `fire` counts). A room that never goes to night starts its day at the end of `wake_window` (`'11:00:00'` by default). There is no `wake` key.
 - Start before `wake_window` opens: the lights hold the night level until it opens. No start by the end of the window: the end counts, but the window never turns a light on. A lit light never drops back to the start level; it continues the ramp.
 - A room `circadian:` block makes every light without `automations` and without `motionlights` follow the curve (an implicit `state: circadian`). An empty `motionlights:` key counts as having motionlights.
 - Lights with their own `automations` get the curve only in entries with `state: circadian`. A light with `motionlights` needs `state: circadian` in its motion entries for the curve during motion.

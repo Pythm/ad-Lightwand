@@ -453,7 +453,7 @@ Lightwand 2.6.0 and later can make the curve itself: brightness follows your day
 - **Colour wheel** (optional, `color_wheel: true`): a colour light goes round the colour wheel instead, from a morning colour to an evening colour. See Colour wheel below.
 
 > [!IMPORTANT]
-> **A night mode is required.** The day of the curve starts when the room leaves a night mode. A room that never goes to night starts its day at the end of `wake_window`.
+> **The day of the curve starts when the room leaves night.** You do not have to configure a night mode: `night` is built in and turns the lights off. Set the room to `night` in the evening and to another mode in the morning, for example `morning` or `automagical`. A room that never goes to night starts its day at the end of `wake_window`.
 
 #### What follows the curve
 
